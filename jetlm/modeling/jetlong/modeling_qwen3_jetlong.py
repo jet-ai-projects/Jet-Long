@@ -301,6 +301,7 @@ class Qwen3JetLongAttention(nn.Module):
         attention_mask: torch.Tensor | None,
         past_key_values: Cache | None = None,
         cache_position: torch.LongTensor | None = None,
+        decode_key_coefficients=None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         input_shape = hidden_states.shape[:-1]
@@ -357,7 +358,6 @@ class Qwen3JetLongAttention(nn.Module):
                 key_base, value_states, self.layer_idx, cache_kwargs
             )
 
-        max_q_pos = cache_position[-1].item() if cache_position is not None else 0
         seq_len = query_base.shape[2]
         total_kv_len = key_base.shape[2]
 
@@ -531,8 +531,16 @@ class Qwen3JetLongAttention(nn.Module):
         # for samples that had left-padding during prefill. Use varlen FA on
         # the distant branch; nearby is past the pad region so regular FA is OK.
 
-        max_q_pos_batch = int(position_ids.max().item())
-        boundary = max(max_q_pos_batch - w_0, 0)
+        dense_boundary = total_kv_len - 1 - w_0
+        use_shared_coefficients = (
+            decode_key_coefficients is not None
+            and not has_any_pad
+            and decode_key_coefficients.cos.shape[0] == dense_boundary
+        )
+        if use_shared_coefficients:
+            boundary = dense_boundary
+        else:
+            boundary = max(int(position_ids.max().item()) - w_0, 0)
 
         # Grouped query per sample
         q_pos_2d = position_ids.float()  # (B, 1)
@@ -569,14 +577,17 @@ class Qwen3JetLongAttention(nn.Module):
             k_distant_base = key_base[:, :, :boundary, :]
             v_distant_base = value_states[:, :, :boundary, :]
 
-            # Per-sample K positions for correction (pads mapped to real pos 0 but skipped in FA)
-            pad_counts_f = pad_counts_kv.float()
-            idx_range_d = torch.arange(boundary, device=device, dtype=torch.float32)
-            k_pos_distant_2d = (idx_range_d.unsqueeze(0) - pad_counts_f.unsqueeze(-1)).clamp(min=0)
-            delta_k_distant_2d = torch.floor(k_pos_distant_2d / G) - k_pos_distant_2d
-            k_distant_group = correction_rotate_per_sample(
-                k_distant_base, delta_k_distant_2d, inv_freq, dtype
-            )
+            k_distant_group = None
+            if use_shared_coefficients:
+                from jetlm.kernels.blackwell_decode import try_rotate_distant_keys
+
+                k_distant_group = try_rotate_distant_keys(k_distant_base, decode_key_coefficients)
+            if k_distant_group is None:
+                # Padded positions map to zero and are masked by varlen attention.
+                idx_range_d = torch.arange(boundary, device=device, dtype=torch.float32)
+                k_pos_distant_2d = (idx_range_d.unsqueeze(0) - pad_counts_kv.float().unsqueeze(-1)).clamp(min=0)
+                delta_k_distant_2d = torch.floor(k_pos_distant_2d / G) - k_pos_distant_2d
+                k_distant_group = correction_rotate_per_sample(k_distant_base, delta_k_distant_2d, inv_freq, dtype)
 
             k_nearby           = k_nearby_base.transpose(1, 2)
             v_nearby           = v_nearby_base.transpose(1, 2)
@@ -732,6 +743,35 @@ class Qwen3JetLongModel(Qwen3PreTrainedModel):
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        if (
+            len(position_embeddings) == 5
+            and hidden_states.shape[0] in (1, 2)
+            and hidden_states.shape[1] == 1
+            and hidden_states.dtype == torch.bfloat16
+            and self.config.head_dim == 128
+            and self.config.num_key_value_heads == 8
+            and isinstance(past_key_values, DynamicCache)
+            and not self.has_sliding_layers
+            and causal_mask_mapping["full_attention"] is None
+            and not self.training
+            and _use_blackwell_attention(hidden_states)
+        ):
+            context_length = past_key_values.get_seq_length() + 1
+            position = context_length - 1
+            if bool((position_ids == position).all().item()):
+                from jetlm.kernels.blackwell_decode import prepare_decode_key_coefficients
+
+                _, _, group_size, inv_freq, _ = position_embeddings
+                kwargs["decode_key_coefficients"] = prepare_decode_key_coefficients(
+                    inv_freq,
+                    context_length=context_length,
+                    position=position,
+                    group_size=group_size,
+                    has_padding=False,
+                    window=self.rotary_emb.jetlong_w,
+                    near_window=self.rotary_emb.jetlong_w_0,
+                )
 
         for decoder_layer in self.layers[: self.config.num_hidden_layers]:
             hidden_states = decoder_layer(

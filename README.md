@@ -92,8 +92,11 @@ falling back to a stale pre-built wheel.
 
 On Blackwell SM100, the `jetlong` method automatically uses a two-pass FA2
 prefill with head dimension 128 for unpadded BF16 or FP16 inference beyond
-the JetLong context window. Set `JETLM_JETLONG_BLACKWELL=0` to select the
-original FA2 implementation.
+the JetLong context window.
+BF16 single-token decode with a dense dynamic cache shares the distant RoPE
+coefficients across layers and applies them with a Triton kernel. The decode
+fast path supports batch sizes 1 and 2 with 8 KV heads and head dimension 128.
+Set `JETLM_JETLONG_BLACKWELL=0` to select the original FA2 implementation.
 
 ### Fused CuTe kernel environment (optional — SM90/H100 only)
 
