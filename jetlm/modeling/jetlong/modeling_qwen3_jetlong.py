@@ -367,6 +367,15 @@ class Qwen3JetLongAttention(nn.Module):
             and attention_mask is None
             and decode_key_coefficients.cos.shape[0] == dense_boundary
         )
+        if use_shared_coefficients and not self.training:
+            from jetlm.kernels.blackwell_split_decode import try_split_decode
+
+            attn_output = try_split_decode(
+                query_base, key_base, value_states, decode_key_coefficients, inv_freq,
+                group_size=G, scale=self.scaling,
+            )
+            if attn_output is not None:
+                return self.o_proj(attn_output.reshape(*input_shape, -1).contiguous()), None
 
         # O(1) pad detection: position_ids[b, -1] is sample b's last real position.
         # For fresh prefill: pad_b = (total_kv_len - 1) - last_real_pos = # of left-pads.
