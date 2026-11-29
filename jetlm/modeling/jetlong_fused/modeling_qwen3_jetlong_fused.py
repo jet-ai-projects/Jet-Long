@@ -21,12 +21,10 @@
 # which caps every evaluated phase at <= w (the pretrained window) and removes OOD
 # phase drift on the high-frequency channels; the local window keeps exact base RoPE.
 #
-# This variant computes the local and distant attention with a fused
-# FlashAttention-4 / CuTe SM90 kernel (jetlm/kernels) rather than a multi-call
-# FlashAttention merge:
-#   prefill — one block-sparse call over the local (base RoPE) and distant (grouped
-#             RoPE) regions, merged once in fp32.
-#   decode  — one streaming-softmax kernel over the nearby and distant regions.
+# This variant computes local and distant attention with Hopper kernels:
+#   prefill — native local and causal calls, or a packed sparse call for custom
+#             geometry, with an LSE merge of the two regions.
+#   decode  — streaming softmax over both regions, using the raw cache when supported.
 # Requires the flash_attn.cute runtime; inference-only.
 
 import math
@@ -283,6 +281,9 @@ class Qwen3JetLongFusedAttention(nn.Module):
         attention_mask: torch.Tensor | None,
         past_key_values: Cache | None = None,
         cache_position: torch.LongTensor | None = None,
+        *,
+        max_q_pos_batch: int | None = None,
+        cache_position_end: int | None = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         input_shape = hidden_states.shape[:-1]
@@ -339,7 +340,6 @@ class Qwen3JetLongFusedAttention(nn.Module):
                 key_base, value_states, self.layer_idx, cache_kwargs
             )
 
-        max_q_pos = cache_position[-1].item() if cache_position is not None else 0
         seq_len = query_base.shape[2]
         total_kv_len = key_base.shape[2]
 
@@ -353,10 +353,6 @@ class Qwen3JetLongFusedAttention(nn.Module):
         else:
             pad_counts_kv = torch.zeros(B, device=device, dtype=torch.long)
             has_any_pad = False
-
-        # JetLong-Fused: the extended (L > w) prefill/decode are computed by the
-        # fused CuTe SM90 kernels (jetlm.kernels) — no FlashAttention-2 is used or
-        # imported here, so this method runs in the FA4/CuTe-only environment.
 
         if seq_len > 1:
             # ---- PATH 2: Prefill (fused single-call, uniform scale) ----
@@ -380,10 +376,9 @@ class Qwen3JetLongFusedAttention(nn.Module):
 
             scale = self.scaling
 
-            # Fused prefill: the disjoint local-window (base RoPE) + distant
-            # (grouped RoPE) partition is computed in a single block-sparse FA4
-            # CuTe call and merged via the fused LSE kernel. Inference-only;
-            # left-padded batches are unsupported (raises if has_any_pad).
+            # Fused prefill computes disjoint local-window (base RoPE) and distant
+            # (grouped RoPE) attention and merges them via the fused LSE kernel.
+            # Inference-only. The backend raises for left-padded batches.
             from jetlm.kernels.cute_jetlong_backend import fused_jetlong_prefill
 
             attn_output = fused_jetlong_prefill(
@@ -403,7 +398,8 @@ class Qwen3JetLongFusedAttention(nn.Module):
         # samples left-padded during prefill; the fused kernel masks those on the
         # distant branch, and the nearby region already sits past the pad region.
 
-        max_q_pos_batch = int(position_ids.max().item())
+        if max_q_pos_batch is None:
+            max_q_pos_batch = int(position_ids.max().item())
         boundary = max(max_q_pos_batch - w_0, 0)
 
         # Grouped query per sample
@@ -424,7 +420,21 @@ class Qwen3JetLongFusedAttention(nn.Module):
                 f"(decode context must exceed w_0={w_0}); use the 'jetlong' method "
                 f"for short contexts."
             )
-        else:
+
+        attn_output = None
+        if attention_mask is None and type(past_key_values) is DynamicCache:
+            if cache_position_end is None and cache_position is not None:
+                cache_position_end = int(cache_position[-1].item())
+            if cache_position_end is not None and total_kv_len == cache_position_end + 1:
+                from jetlm.kernels.cute_jetlong_backend import try_direct_jetlong_decode
+
+                attn_output = try_direct_jetlong_decode(
+                    q_base_fa, q_group_fa, key_base, value_states,
+                    boundary=boundary, inv_freq=inv_freq, group_size=G,
+                    has_any_pad=has_any_pad, training=self.training,
+                )
+
+        if attn_output is None:
             k_nearby_base = key_base[:, :, boundary:, :]
             v_nearby_base = value_states[:, :, boundary:, :]
             k_distant_base = key_base[:, :, :boundary, :]
@@ -435,24 +445,31 @@ class Qwen3JetLongFusedAttention(nn.Module):
             idx_range_d = torch.arange(boundary, device=device, dtype=torch.float32)
             k_pos_distant_2d = (idx_range_d.unsqueeze(0) - pad_counts_f.unsqueeze(-1)).clamp(min=0)
             delta_k_distant_2d = torch.floor(k_pos_distant_2d / G) - k_pos_distant_2d
-            k_distant_group = correction_rotate_per_sample(
-                k_distant_base, delta_k_distant_2d, inv_freq, dtype
-            )
 
-            k_nearby           = k_nearby_base.transpose(1, 2)
-            v_nearby           = v_nearby_base.transpose(1, 2)
-            k_distant_group_fa = k_distant_group.transpose(1, 2)
-            v_distant          = v_distant_base.transpose(1, 2)
+            from jetlm.kernels.cute_jetlong_backend import fused_jetlong_decode, prepare_decode_distant_kv
+
+            k_distant_group_fa, v_distant_bucket = prepare_decode_distant_kv(
+                k_distant_base, v_distant_base, delta_k_distant_2d, inv_freq, dtype,
+                has_any_pad=has_any_pad, training=self.training,
+            )
+            distant_k_is_bucketed = k_distant_group_fa is not None
+            if k_distant_group_fa is None:
+                k_distant_group_fa = correction_rotate_per_sample(
+                    k_distant_base, delta_k_distant_2d, inv_freq, dtype
+                ).transpose(1, 2)
+
+            k_nearby = k_nearby_base.transpose(1, 2)
+            v_nearby = v_nearby_base.transpose(1, 2)
+            v_distant = v_distant_base.transpose(1, 2)
 
             # Fused decode: near (base RoPE, sliding window) + distant (grouped
             # RoPE) attention streamed through one online-softmax accumulation in
             # a single CuTe kernel. Inference-only; left-padded batches unsupported.
-            from jetlm.kernels.cute_jetlong_backend import fused_jetlong_decode
-
             attn_output = fused_jetlong_decode(
                 q_base_fa, q_group_fa, k_nearby, v_nearby, k_distant_group_fa, v_distant,
                 inv_freq=inv_freq, group_size=G,
                 has_any_pad=has_any_pad, training=self.training,
+                distant_k_is_bucketed=distant_k_is_bucketed, distant_v_bucket=v_distant_bucket,
             )
 
         # (B, 1, num_heads, D) -> (B, 1, hidden_size)
@@ -514,11 +531,14 @@ class Qwen3JetLongFusedModel(Qwen3PreTrainedModel):
         if use_cache and past_key_values is None:
             past_key_values = DynamicCache(config=self.config)
 
+        cache_position_end = None
         if cache_position is None:
             past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
             cache_position = torch.arange(
                 past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device
             )
+            if type(past_key_values) is DynamicCache:
+                cache_position_end = past_seen_tokens + inputs_embeds.shape[1] - 1
 
         if position_ids is None:
             position_ids = cache_position.unsqueeze(0)
@@ -540,6 +560,13 @@ class Qwen3JetLongFusedModel(Qwen3PreTrainedModel):
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        max_q_pos_batch = None
+        if hidden_states.shape[1] == 1 and len(position_embeddings) == 5:
+            # Share the logical position used by the decode split across layers.
+            max_q_pos_batch = int(position_embeddings[4].max().item())
+            # The raw-cache guard uses the physical index, which can differ from position_ids.
+            if cache_position_end is None and type(past_key_values) is DynamicCache:
+                cache_position_end = int(cache_position[-1].item())
 
         for decoder_layer in self.layers[: self.config.num_hidden_layers]:
             hidden_states = decoder_layer(
@@ -550,6 +577,8 @@ class Qwen3JetLongFusedModel(Qwen3PreTrainedModel):
                 past_key_values=past_key_values,
                 use_cache=use_cache,
                 cache_position=cache_position,
+                max_q_pos_batch=max_q_pos_batch,
+                cache_position_end=cache_position_end,
                 **kwargs,
             )
 
