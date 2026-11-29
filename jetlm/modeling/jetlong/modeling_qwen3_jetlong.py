@@ -506,9 +506,9 @@ class Qwen3JetLongAttention(nn.Module):
                 and self.head_dim == 128
                 and _use_blackwell_attention(q_base_fa)
             ):
-                from jetlm.kernels.blackwell_prefill import prefill_fa2_two_pass
+                from jetlm.kernels.blackwell_prefill import prefill_blackwell_two_pass
 
-                attn_output = prefill_fa2_two_pass(
+                attn_output = prefill_blackwell_two_pass(
                     q_base_fa, q_group_fa, k_base_fa, k_group_fa, v_fa,
                     w0=w_0, softmax_scale=scale,
                 )
