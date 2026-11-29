@@ -59,8 +59,6 @@ def _make_mask_mod(base_seqlen_q: int, base_seqlen_k: int, seqstart_q: int, wind
 
 
 def _get_block_sparse_tensors(
-    batch_size: int,
-    num_q_heads: int,
     seqlen_q: int,
     seqlen_k: int,
     seqstart_q: int,
@@ -70,8 +68,6 @@ def _get_block_sparse_tensors(
     device: torch.device,
 ):
     key = (
-        int(batch_size),
-        int(num_q_heads),
         int(seqlen_q),
         int(seqlen_k),
         int(seqstart_q),
@@ -88,11 +84,13 @@ def _get_block_sparse_tensors(
     from flash_attn.cute.compute_block_sparsity import compute_block_sparsity
 
     mask_mod = _make_mask_mod(seqlen_q, seqlen_k, seqstart_q, window_size_left)
+    # All rows in the batch use the same query offset and the mask ignores head.
+    # FA4 broadcasts these dimensions and can use packed GQA with a singleton head.
     _, sparse_tensors = compute_block_sparsity(
         tile_m=tile_m,
         tile_n=tile_n,
-        batch_size=batch_size,
-        num_heads=num_q_heads,
+        batch_size=1,
+        num_heads=1,
         seqlen_q=2 * seqlen_q,
         seqlen_k=2 * seqlen_k,
         mask_mod=mask_mod,
@@ -180,7 +178,7 @@ def fa4_cute_prefill_sm90_jetlong_fused(
     _ensure_fa4_importable(None)
     from flash_attn.cute.interface import flash_attn_func
 
-    batch_size, seqlen_q, num_q_heads, _ = q_base.shape
+    seqlen_q = q_base.shape[1]
     seqlen_k = k_base.shape[1]
     if seqstart_q_scalar is None:
         seqstart_vals = tuple(int(x) for x in seqstart_q.detach().cpu().tolist())
@@ -195,8 +193,6 @@ def fa4_cute_prefill_sm90_jetlong_fused(
     v_packed = torch.cat((value, value), dim=1).contiguous()
 
     full_block_cnt, full_block_idx, mask_block_cnt, mask_block_idx = _get_block_sparse_tensors(
-        batch_size=batch_size,
-        num_q_heads=num_q_heads,
         seqlen_q=seqlen_q,
         seqlen_k=seqlen_k,
         seqstart_q=seqstart_scalar,

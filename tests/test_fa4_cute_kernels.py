@@ -385,23 +385,33 @@ def test_fa4_cute_decode_rejects_bad_metadata():
         )
 
 
+@pytest.mark.parametrize(
+    "batch,seqlen_q,seqlen_k,nheads,nheads_kv,w0,dtype",
+    [
+        pytest.param(1, 256, 256, 8, 4, 64, torch.bfloat16, id="fresh-aligned"),
+        pytest.param(2, 257, 257, 16, 8, 64, torch.bfloat16, id="fresh-odd-b2-gqa2"),
+        pytest.param(2, 256, 512, 32, 8, 128, torch.bfloat16, id="chunk-aligned-b2-gqa4"),
+        pytest.param(2, 129, 450, 32, 8, 128, torch.float16, id="chunk-odd-b2-gqa4"),
+        pytest.param(2, 17, 17, 8, 8, 64, torch.float16, id="fresh-short-b2-mha"),
+    ],
+)
 @torch.inference_mode()
-def test_fa4_cute_prefill_matches_torch_native():
+def test_fa4_cute_prefill_matches_torch_native(batch, seqlen_q, seqlen_k, nheads, nheads_kv, w0, dtype):
     _require_fa4_sm90()
     from jetlm.kernels.cute_prefill_sm90 import fa4_cute_prefill_sm90_jetlong_fused
 
     torch.manual_seed(3)
-    batch, seqlen, nheads, nheads_kv, head_dim = 1, 256, 8, 4, 128
-    w0, seqstart = 64, 0
-    q_base = torch.randn(batch, seqlen, nheads, head_dim, device="cuda", dtype=torch.bfloat16)
-    q_group = torch.randn(batch, seqlen, nheads, head_dim, device="cuda", dtype=torch.bfloat16)
-    k_base = torch.randn(batch, seqlen, nheads_kv, head_dim, device="cuda", dtype=torch.bfloat16)
-    k_group = torch.randn(batch, seqlen, nheads_kv, head_dim, device="cuda", dtype=torch.bfloat16)
-    value = torch.randn(batch, seqlen, nheads_kv, head_dim, device="cuda", dtype=torch.bfloat16)
-    q_idx = torch.arange(seqlen, device="cuda").view(1, seqlen, 1)
-    k_idx = torch.arange(seqlen, device="cuda").view(1, 1, seqlen)
-    local_mask = (k_idx <= q_idx + seqstart) & (k_idx >= q_idx + seqstart - w0)
-    distant_mask = k_idx < q_idx + seqstart - w0
+    head_dim = 128
+    seqstart = seqlen_k - seqlen_q
+    q_base = torch.randn(batch, seqlen_q, nheads, head_dim, device="cuda", dtype=dtype)
+    q_group = torch.randn_like(q_base)
+    k_base = torch.randn(batch, seqlen_k, nheads_kv, head_dim, device="cuda", dtype=dtype)
+    k_group = torch.randn_like(k_base)
+    value = torch.randn_like(k_base)
+    q_abs = torch.arange(seqlen_q, device="cuda").view(1, seqlen_q, 1) + seqstart
+    k_idx = torch.arange(seqlen_k, device="cuda").view(1, 1, seqlen_k)
+    local_mask = (k_idx <= q_abs) & (k_idx >= q_abs - w0)
+    distant_mask = k_idx < q_abs - w0
 
     local_out, local_lse = _attention_ref(q_base, k_base, value, local_mask.expand(batch, -1, -1))
     distant_out, distant_lse = _attention_ref(q_group, k_group, value, distant_mask.expand(batch, -1, -1))
@@ -423,6 +433,7 @@ def test_fa4_cute_prefill_matches_torch_native():
     )
     _assert_allclose(actual, expected, atol=1e-1)
     assert actual_lse.shape == expected_lse.shape
+    assert actual_lse.dtype == torch.float32
     _assert_allclose(actual_lse, expected_lse, atol=1e-1)
 
 
