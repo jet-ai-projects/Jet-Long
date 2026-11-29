@@ -31,7 +31,9 @@
 # semantics in the A+B-C merge. No YaRN ramp, no temperature, no calibration.
 
 import math
+import os
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -234,6 +236,21 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     batch, num_kv_heads, slen, head_dim = hidden_states.shape
     hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_kv_heads, n_rep, slen, head_dim)
     return hidden_states.reshape(batch, num_kv_heads * n_rep, slen, head_dim)
+
+
+@lru_cache(maxsize=None)
+def _is_sm100(device: torch.device) -> bool:
+    return torch.cuda.get_device_capability(device) == (10, 0)
+
+
+def _use_blackwell_attention(query: torch.Tensor) -> bool:
+    return (
+        os.environ.get("JETLM_JETLONG_BLACKWELL", "1") != "0"
+        and query.is_cuda
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and not torch.is_grad_enabled()
+        and _is_sm100(query.device)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -465,6 +482,20 @@ class Qwen3JetLongAttention(nn.Module):
             k_base_fa  = key_base.transpose(1, 2)
             k_group_fa = k_group.transpose(1, 2)
             v_fa       = value_states.transpose(1, 2)
+
+            if (
+                attention_mask is None
+                and not self.training
+                and self.head_dim == 128
+                and _use_blackwell_attention(q_base_fa)
+            ):
+                from jetlm.kernels.blackwell_prefill import prefill_fa2_two_pass
+
+                attn_output = prefill_fa2_two_pass(
+                    q_base_fa, q_group_fa, k_base_fa, k_group_fa, v_fa,
+                    w0=w_0, softmax_scale=scale,
+                )
+                return self.o_proj(attn_output.reshape(*input_shape, -1).contiguous()), None
 
             out_A, lse_A = _fa_with_lse(q_base_fa,  k_base_fa,  v_fa, scale, causal=True, window_size=(w_0, 0))
             out_B, lse_B = _fa_with_lse(q_group_fa, k_group_fa, v_fa, scale, causal=True)
