@@ -33,6 +33,7 @@
 import math
 import os
 from collections.abc import Callable
+from contextlib import nullcontext
 from functools import lru_cache
 from typing import Optional
 
@@ -784,17 +785,32 @@ class Qwen3JetLongModel(Qwen3PreTrainedModel):
                     near_window=self.rotary_emb.jetlong_w_0,
                 )
 
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
-            hidden_states = decoder_layer(
-                hidden_states,
-                attention_mask=causal_mask_mapping[decoder_layer.attention_type],
-                position_embeddings=position_embeddings,
-                position_ids=position_ids,
-                past_key_values=past_key_values,
-                use_cache=use_cache,
-                cache_position=cache_position,
-                **kwargs,
-            )
+        append_context = nullcontext()
+        if (
+            use_cache
+            and kwargs.get("decode_key_coefficients") is not None
+            and type(past_key_values) is DynamicCache
+            and not past_key_values.offloading
+            and inputs_embeds.shape[0] == 2
+            and self.config.num_attention_heads in (16, 32)
+            and past_key_values.get_seq_length() >= 131_072
+            and not torch.compiler.is_compiling()
+        ):
+            from jetlm.kernels.blackwell_cache import append_model_forward
+
+            append_context = append_model_forward(past_key_values, inputs_embeds.device)
+        with append_context:
+            for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+                hidden_states = decoder_layer(
+                    hidden_states,
+                    attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                    position_embeddings=position_embeddings,
+                    position_ids=position_ids,
+                    past_key_values=past_key_values,
+                    use_cache=use_cache,
+                    cache_position=cache_position,
+                    **kwargs,
+                )
 
         hidden_states = self.norm(hidden_states)
         return BaseModelOutputWithPast(

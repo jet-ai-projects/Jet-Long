@@ -97,6 +97,8 @@ BF16 single-token decode with a dense dynamic cache shares distant RoPE
 coefficients across layers. Split-K attention applies the rotation inside
 its key tiles for batch sizes 1 and 2 with 16 or 32 query heads, 8 KV heads,
 and head dimension 128.
+Dense batch-two decode adopts a bounded KV buffer on the first extended
+step with at least 128K cached tokens. Subsequent tokens append in place.
 Set `JETLM_JETLONG_BLACKWELL=0` to select the original FA2 implementation.
 
 For native FlashAttention-4 prefill on SM100, install the optional packages in
