@@ -49,6 +49,23 @@ def prepare_decode_distant_key(
     training: bool,
 ) -> torch.Tensor | None:
     """Pack base-rotated distant K, or leave correction to the eager caller."""
+    packed_key, _ = prepare_decode_distant_kv(
+        key, None, delta_positions, inv_freq, dtype, has_any_pad=has_any_pad, training=training,
+    )
+    return packed_key
+
+
+def prepare_decode_distant_kv(
+    key: torch.Tensor,
+    value: torch.Tensor | None,
+    delta_positions: torch.Tensor,
+    inv_freq: torch.Tensor,
+    dtype: torch.dtype,
+    *,
+    has_any_pad: bool,
+    training: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Pack distant K and eligible raw V into contiguous CuTe buckets."""
     batch, _, length, dim = key.shape
     if (
         training or has_any_pad or _use_reference_decode()
@@ -56,23 +73,34 @@ def prepare_decode_distant_key(
         or not all(key.shape) or dim % 2 or key.stride(-1) != 1
         or delta_positions.shape not in ((1, length), (batch, length)) or inv_freq.numel() != dim // 2
     ):
-        return None
+        return None, None
     if torch.is_grad_enabled() and (key.requires_grad or delta_positions.requires_grad or inv_freq.requires_grad):
-        return None
+        return None, None
 
     try:
         from jetlm.kernels.rotary_pack import pack_rotary_bshd
     except ModuleNotFoundError as exc:
         if exc.name != "triton":
             raise
-        return None
+        return None, None
+
+    padded_length = _round_up(length, _DECODE_DISTANT_BUCKET)
+    if value is not None and (
+        value.shape != key.shape or value.device != key.device or value.dtype != dtype
+        or value.stride(-1) != 1 or value.is_neg()
+        or (torch.is_grad_enabled() and value.requires_grad)
+        or (length == padded_length and value.transpose(1, 2).is_contiguous())
+    ):
+        # Keep eager V handling for unsupported layouts and already packed values.
+        value = None
 
     # Use the same FP32 angle and trigonometry as eager RoPE. Keep shared
     # positions in one coefficient row for all samples.
     angles = (delta_positions.float().unsqueeze(-1) * inv_freq.float().view(1, 1, -1)).contiguous()
     cos = angles.cos().to(dtype)
     sin = angles.sin().to(dtype)
-    return pack_rotary_bshd(key, cos, sin, _round_up(length, _DECODE_DISTANT_BUCKET))
+    del angles
+    return pack_rotary_bshd(key, cos, sin, padded_length, value=value)
 
 
 def fused_jetlong_prefill(
@@ -159,6 +187,7 @@ def fused_jetlong_decode(
     has_any_pad: bool,
     training: bool,
     distant_k_is_bucketed: bool = False,
+    distant_v_bucket: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if training:
         raise RuntimeError("JetLong backend 'fused' is inference-only")
@@ -185,7 +214,7 @@ def fused_jetlong_decode(
     # the true length is passed via seqused_distant and the kernel masks the padding.
     distant_padded = _round_up(distant_len, _DECODE_DISTANT_BUCKET)
     key_distant_b = key_distant_group if distant_k_is_bucketed else _pad_seq(key_distant_group, distant_padded)
-    value_distant_b = _pad_seq(value_distant, distant_padded)
+    value_distant_b = distant_v_bucket if distant_v_bucket is not None else _pad_seq(value_distant, distant_padded)
     num_splits = min(4, max(1, math.ceil((near_len + distant_len) / tile_n)))
     out, _ = fa4_cute_decode_sm90_jetlong_fused(
         query_base.contiguous(),

@@ -119,6 +119,49 @@ def test_decode_distant_key_pack_matches_staged_rounding(monkeypatch, dtype, len
     assert prepare_decode_distant_key(key, delta, inv_freq, dtype, has_any_pad=False, training=False) is None
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("length", [8192, 8193])
+@pytest.mark.parametrize("position_rows", [1, 2], ids=["shared", "distinct"])
+@torch.inference_mode()
+def test_decode_distant_kv_pack_copies_sliced_values(monkeypatch, dtype, length, position_rows):
+    _require_fa4_sm90()
+    from jetlm.kernels.cute_jetlong_backend import _pad_seq, prepare_decode_distant_kv
+
+    monkeypatch.delenv("JETLM_JETLONG_FUSED_DECODE", raising=False)
+    batch, heads, dim, group = 2, 3, 128, 3
+    generator = torch.Generator(device="cuda").manual_seed(2026)
+    key = torch.randn(batch, heads, length + 5, dim, device="cuda", dtype=dtype, generator=generator)[:, :, 2:-3]
+    value_bits = torch.randint(
+        -32768, 32768, (batch, length + 3, heads * 2, dim), device="cuda", dtype=torch.int16, generator=generator,
+    )
+    value = value_bits.view(dtype)[:, 1 : length + 1, ::2].transpose(1, 2)
+    assert not key.is_contiguous() and not value.is_contiguous()
+    assert key.stride() != value.stride()
+
+    pos = torch.arange(length, device="cuda", dtype=torch.float32).unsqueeze(0)
+    pos = pos + torch.arange(position_rows, device="cuda", dtype=torch.float32)[:, None] * group
+    delta = torch.floor(pos / group) - pos
+    inv_freq = 1.0 / (1000000.0 ** (torch.arange(0, dim, 2, device="cuda", dtype=torch.float32) / dim))
+    padded = ((length + 8191) // 8192) * 8192
+    packed_k, packed_v = prepare_decode_distant_kv(key, value, delta, inv_freq, dtype, has_any_pad=False, training=False)
+
+    assert packed_k.is_contiguous() and packed_v.is_contiguous()
+    expected_k = _pad_seq(_correction_rotate_ref(key, delta, inv_freq).transpose(1, 2), padded)
+    expected_v = _pad_seq(value.transpose(1, 2), padded)
+    assert torch.equal(packed_k.view(torch.int16), expected_k.view(torch.int16))
+    assert torch.equal(packed_v.view(torch.int16), expected_v.view(torch.int16))
+
+    if length == padded:
+        contiguous_v = value.transpose(1, 2).contiguous().transpose(1, 2)
+        strided_v = value.new_empty((*value.shape, 2))[..., 0]
+        for fallback_v in (contiguous_v, strided_v):
+            k_only, packed_v = prepare_decode_distant_kv(
+                key, fallback_v, delta, inv_freq, dtype, has_any_pad=False, training=False,
+            )
+            assert packed_v is None
+            assert torch.equal(k_only.view(torch.int16), expected_k.view(torch.int16))
+
+
 def _tiny_jetlong_model():
     # The jetlong_fused variant always runs the fused CuTe kernel (no backend knob).
     from transformers import AutoConfig, AutoModelForCausalLM
@@ -265,12 +308,13 @@ def test_qwen3_jetlong_decode_pack_matches_eager_cache_path(monkeypatch, prompt_
     monkeypatch.delenv("JETLM_JETLONG_FUSED_DECODE", raising=False)
     model = _tiny_jetlong_model()
     tokens = torch.arange(2 * (prompt_length + 3), device="cuda").reshape(2, -1) % model.config.vocab_size
-    pack = backend.prepare_decode_distant_key
+    pack = backend.prepare_decode_distant_kv
     packed_lengths = []
 
-    def track_pack(key, *args, **kwargs):
-        out = pack(key, *args, **kwargs)
-        assert out is not None
+    def track_pack(key, value, delta_positions, *args, **kwargs):
+        assert delta_positions.shape == (1, key.shape[2])
+        out = pack(key, value, delta_positions, *args, **kwargs)
+        assert all(tensor is not None for tensor in out)
         packed_lengths.append(key.shape[2])
         return out
 
@@ -288,17 +332,52 @@ def test_qwen3_jetlong_decode_pack_matches_eager_cache_path(monkeypatch, prompt_
             logits.append(out.logits)
         return logits, cache.layers[0].keys, cache.layers[0].values
 
-    monkeypatch.setattr(backend, "prepare_decode_distant_key", track_pack)
+    monkeypatch.setattr(backend, "prepare_decode_distant_kv", track_pack)
     actual_logits, actual_k, actual_v = forward_steps()
     w, near = model.config.jetlong["w"], model.config.jetlong["w_0"]
     assert packed_lengths == [pos - near for pos in range(prompt_length, tokens.shape[1]) if pos >= w]
 
-    monkeypatch.setattr(backend, "prepare_decode_distant_key", lambda *args, **kwargs: None)
+    monkeypatch.setattr(backend, "prepare_decode_distant_kv", lambda *args, **kwargs: (None, None))
     eager_logits, eager_k, eager_v = forward_steps()
     assert torch.equal(actual_k, eager_k)
     assert torch.equal(actual_v, eager_v)
     for actual, eager in zip(actual_logits, eager_logits, strict=True):
         torch.testing.assert_close(actual, eager, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_qwen3_jetlong_generate_matches_key_only_pack(monkeypatch):
+    _require_fa4_sm90()
+    from jetlm.kernels import cute_jetlong_backend as backend
+
+    monkeypatch.delenv("JETLM_JETLONG_FUSED_DECODE", raising=False)
+    model = _tiny_jetlong_model()
+    w, near = model.config.jetlong["w"], model.config.jetlong["w_0"]
+    tokens = torch.arange(2 * (w - 1), device="cuda").reshape(2, -1) % model.config.vocab_size
+    options = dict(
+        attention_mask=torch.ones_like(tokens), max_new_tokens=4, do_sample=False,
+        eos_token_id=None, pad_token_id=0, use_cache=True,
+    )
+    pack = backend.prepare_decode_distant_kv
+    packed_lengths = []
+
+    def track_pack(key, value, *args, **kwargs):
+        out = pack(key, value, *args, **kwargs)
+        assert all(tensor is not None for tensor in out)
+        packed_lengths.append(key.shape[2])
+        return out
+
+    def pack_key_only(key, value, *args, **kwargs):
+        return pack(key, None, *args, **kwargs)
+
+    monkeypatch.setattr(backend, "prepare_decode_distant_kv", track_pack)
+    actual = model.generate(tokens, **options)
+    assert packed_lengths == [w - near, w + 1 - near]
+
+    monkeypatch.setattr(backend, "prepare_decode_distant_kv", pack_key_only)
+    expected = model.generate(tokens, **options)
+    assert actual.shape == (2, w + 3)
+    assert torch.equal(actual, expected)
 
 
 @torch.inference_mode()

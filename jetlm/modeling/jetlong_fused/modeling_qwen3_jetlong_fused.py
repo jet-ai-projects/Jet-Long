@@ -434,10 +434,10 @@ class Qwen3JetLongFusedAttention(nn.Module):
             k_pos_distant_2d = (idx_range_d.unsqueeze(0) - pad_counts_f.unsqueeze(-1)).clamp(min=0)
             delta_k_distant_2d = torch.floor(k_pos_distant_2d / G) - k_pos_distant_2d
 
-            from jetlm.kernels.cute_jetlong_backend import fused_jetlong_decode, prepare_decode_distant_key
+            from jetlm.kernels.cute_jetlong_backend import fused_jetlong_decode, prepare_decode_distant_kv
 
-            k_distant_group_fa = prepare_decode_distant_key(
-                k_distant_base, delta_k_distant_2d, inv_freq, dtype,
+            k_distant_group_fa, v_distant_bucket = prepare_decode_distant_kv(
+                k_distant_base, v_distant_base, delta_k_distant_2d, inv_freq, dtype,
                 has_any_pad=has_any_pad, training=self.training,
             )
             distant_k_is_bucketed = k_distant_group_fa is not None
@@ -457,7 +457,7 @@ class Qwen3JetLongFusedAttention(nn.Module):
                 q_base_fa, q_group_fa, k_nearby, v_nearby, k_distant_group_fa, v_distant,
                 inv_freq=inv_freq, group_size=G,
                 has_any_pad=has_any_pad, training=self.training,
-                distant_k_is_bucketed=distant_k_is_bucketed,
+                distant_k_is_bucketed=distant_k_is_bucketed, distant_v_bucket=v_distant_bucket,
             )
 
         # (B, 1, num_heads, D) -> (B, 1, hidden_size)

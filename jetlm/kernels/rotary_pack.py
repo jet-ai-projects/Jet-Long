@@ -9,8 +9,9 @@ import triton.language as tl
 @triton.jit(do_not_specialize=["length", "padded_length"])
 def _pack_rotary_bshd(
     src, cos, sin, dst, length, padded_length, stride_b, stride_h, stride_s,
+    value_src, value_dst, value_stride_b, value_stride_h, value_stride_s,
     HEADS: tl.constexpr, HALF: tl.constexpr, BLOCK_S: tl.constexpr, BLOCK_D: tl.constexpr,
-    SHARED_COEFFS: tl.constexpr,
+    SHARED_COEFFS: tl.constexpr, PACK_VALUE: tl.constexpr,
 ):
     head = tl.program_id(0)
     batch = tl.program_id(2).to(tl.int64)
@@ -38,25 +39,42 @@ def _pack_rotary_bshd(
     tl.store(dst + dst_offset, (lo_cos + neg_hi_sin).to(dtype), store)
     tl.store(dst + dst_offset + HALF, (hi_cos + lo_sin).to(dtype), store)
 
+    if PACK_VALUE:
+        value_row = batch * value_stride_b + head.to(tl.int64) * value_stride_h + pos.to(tl.int64) * value_stride_s
+        value_offset = value_row[:, None] + dim[None, :]
+        value_lo = tl.load(value_src + value_offset, valid, other=0)
+        value_hi = tl.load(value_src + value_offset + HALF, valid, other=0)
+        tl.store(value_dst + dst_offset, value_lo, store)
+        tl.store(value_dst + dst_offset + HALF, value_hi, store)
+
 
 def pack_rotary_bshd(
     src: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, padded_length: int,
-) -> torch.Tensor:
+    *, value: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Rotate BHSD input into zero-padded BSHD with contiguous coefficients.
 
     Coefficients have shape (1, S, D/2) for shared positions or (B, S, D/2)
     for per-sample positions.
-    The source and coefficients share a FP16 or BF16 dtype and the source's last
-    dimension has stride one. The other source strides may include cache gaps.
+    An optional value with the same shape, device, and FP16 or BF16 dtype is
+    copied bitwise into a second bucket. Both inputs have a unit last stride
+    and may have independent strides along the other dimensions.
     """
     batch, heads, length, dim = src.shape
-    result = src.new_empty((batch, padded_length, heads, dim))
+    shape = (batch, padded_length, heads, dim)
+    result = src.new_empty(shape)
+    value_result = None
+    value_strides = (0, 0, 0)
+    if value is not None:
+        value_result = value.new_empty(shape)
+        value_strides = value.stride()[:3]
     block_s = 16
     with torch.cuda.device(src.device):
         _pack_rotary_bshd[(heads, triton.cdiv(padded_length, block_s), batch)](
             src, cos, sin, result, length, padded_length, *src.stride()[:3],
+            value, value_result, *value_strides,
             heads, dim // 2, block_s, triton.next_power_of_2(dim // 2),
-            SHARED_COEFFS=cos.shape[0] == 1,
+            SHARED_COEFFS=cos.shape[0] == 1, PACK_VALUE=value is not None,
             enable_fp_fusion=False,
         )
-    return result
+    return result, value_result
