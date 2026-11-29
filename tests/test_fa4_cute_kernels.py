@@ -473,32 +473,47 @@ def test_fa4_cute_decode_rejects_bad_metadata():
 
 
 @pytest.mark.parametrize(
-    "batch,seqlen_q,seqlen_k,nheads,nheads_kv,w0,dtype",
+    "batch,q_len,k_len,nheads,nheads_kv,w0,dtype",
     [
-        pytest.param(1, 256, 256, 8, 4, 64, torch.bfloat16, id="fresh-aligned"),
-        pytest.param(2, 257, 257, 16, 8, 64, torch.bfloat16, id="fresh-odd-b2-gqa2"),
-        pytest.param(2, 256, 512, 32, 8, 128, torch.bfloat16, id="chunk-aligned-b2-gqa4"),
-        pytest.param(2, 129, 450, 32, 8, 128, torch.float16, id="chunk-odd-b2-gqa4"),
-        pytest.param(2, 17, 17, 8, 8, 64, torch.float16, id="fresh-short-b2-mha"),
+        (1, 256, 256, 8, 4, 64, torch.bfloat16),         # Complete and partial empty tiles.
+        (2, 257, 257, 16, 8, 64, torch.bfloat16),       # Odd fresh prefill with a partial tile.
+        (2, 257, 257, 16, 8, 127, torch.bfloat16),      # Exact empty-tile boundary.
+        (2, 130, 130, 32, 8, 128, torch.float16),       # One distant key and one live row.
+        (2, 256, 512, 32, 8, 128, torch.bfloat16),      # Aligned chunk with distinct batch rows.
+        (2, 129, 450, 32, 8, 128, torch.float16),       # Odd chunk and strided K/V crop.
+        (1, 128, 384, 16, 8, 256, torch.bfloat16),      # Chunk with one empty row, no skip.
+        (2, 17, 17, 8, 8, 16, torch.float16),           # Empty distant prefix.
+        (1, 65, 65, 16, 8, 0, torch.bfloat16),         # A zero-width left window keeps self.
     ],
 )
 @torch.inference_mode()
-def test_fa4_cute_prefill_matches_torch_native(batch, seqlen_q, seqlen_k, nheads, nheads_kv, w0, dtype):
+def test_fa4_cute_prefill_matches_torch_native(monkeypatch, batch, q_len, k_len, nheads, nheads_kv, w0, dtype):
     _require_fa4_sm90()
-    from jetlm.kernels.cute_prefill_sm90 import fa4_cute_prefill_sm90_jetlong_fused
+    from jetlm.kernels import cute_prefill_sm90 as prefill
+
+    merge = prefill.merge2_bshd
+
+    def check_distant_rows(out_near, lse_near, out_dist, lse_dist):
+        assert torch.equal(lse_dist.isneginf(), distant_lse.isneginf())
+        empty_rows = max(0, q_len - (k_len - w0 - 1))
+        assert torch.count_nonzero(out_dist[:, :empty_rows]).item() == 0
+        _assert_allclose(lse_dist[..., empty_rows:], distant_lse[..., empty_rows:], atol=1e-1)
+        return merge(out_near, lse_near, out_dist, lse_dist)
+
+    def unexpected_merge(*args):
+        pytest.fail("the empty distant prefix needs no merge")
 
     torch.manual_seed(3)
-    head_dim = 128
-    seqstart = seqlen_k - seqlen_q
-    q_base = torch.randn(batch, seqlen_q, nheads, head_dim, device="cuda", dtype=dtype)
+    seqstart = k_len - q_len
+    q_base = torch.randn(batch, q_len, nheads, 128, device="cuda", dtype=dtype)
     q_group = torch.randn_like(q_base)
-    k_base = torch.randn(batch, seqlen_k, nheads_kv, head_dim, device="cuda", dtype=dtype)
+    k_base = torch.randn(batch, k_len, nheads_kv, 128, device="cuda", dtype=dtype)
     k_group = torch.randn_like(k_base)
     value = torch.randn_like(k_base)
-    q_abs = torch.arange(seqlen_q, device="cuda").view(1, seqlen_q, 1) + seqstart
-    k_idx = torch.arange(seqlen_k, device="cuda").view(1, 1, seqlen_k)
-    local_mask = (k_idx <= q_abs) & (k_idx >= q_abs - w0)
-    distant_mask = k_idx < q_abs - w0
+    q_idx = torch.arange(q_len, device="cuda").view(1, q_len, 1)
+    k_idx = torch.arange(k_len, device="cuda").view(1, 1, k_len)
+    local_mask = (k_idx <= q_idx + seqstart) & (k_idx >= q_idx + seqstart - w0)
+    distant_mask = k_idx < q_idx + seqstart - w0
 
     local_out, local_lse = _attention_ref(q_base, k_base, value, local_mask.expand(batch, -1, -1))
     distant_out, distant_lse = _attention_ref(q_group, k_group, value, distant_mask.expand(batch, -1, -1))
@@ -506,7 +521,13 @@ def test_fa4_cute_prefill_matches_torch_native(batch, seqlen_q, seqlen_k, nheads
 
     expected_lse = torch.logaddexp(local_lse, distant_lse)
 
-    actual, actual_lse = fa4_cute_prefill_sm90_jetlong_fused(
+    monkeypatch.setattr(prefill, "merge2_bshd", check_distant_rows if k_len > w0 + 1 else unexpected_merge)
+
+    def unexpected_sparse(*args, **kwargs):
+        pytest.fail("the standard offset and geometry should use native FA4 masks")
+
+    monkeypatch.setattr(prefill, "_get_block_sparse_tensors", unexpected_sparse)
+    actual, actual_lse = prefill.fa4_cute_prefill_sm90_jetlong_fused(
         q_base,
         q_group,
         k_base,
@@ -522,6 +543,36 @@ def test_fa4_cute_prefill_matches_torch_native(batch, seqlen_q, seqlen_k, nheads
     assert actual_lse.shape == expected_lse.shape
     assert actual_lse.dtype == torch.float32
     _assert_allclose(actual_lse, expected_lse, atol=1e-1)
+
+
+@pytest.mark.parametrize("seqstart,tile_m", [(0, 128), (128, 256)])
+@torch.inference_mode()
+def test_fa4_cute_prefill_keeps_sparse_fallback(monkeypatch, seqstart, tile_m):
+    _require_fa4_sm90()
+    from jetlm.kernels import cute_prefill_sm90 as prefill
+
+    def unexpected_native(*args, **kwargs):
+        pytest.fail("nonstandard offset or sparse tile should use packed FA4")
+
+    monkeypatch.setattr(prefill, "_native_prefill", unexpected_native)
+    torch.manual_seed(7)
+    q_base = torch.randn(1, 256, 8, 128, device="cuda", dtype=torch.bfloat16)
+    q_group = torch.randn_like(q_base)
+    k_base = torch.randn(1, 384, 4, 128, device="cuda", dtype=torch.bfloat16)
+    k_group = torch.randn_like(k_base)
+    value = torch.randn_like(k_base)
+    q_abs = torch.arange(256, device="cuda").view(1, -1, 1) + seqstart
+    keys = torch.arange(384, device="cuda").view(1, 1, -1)
+    out_near, lse_near = _attention_ref(q_base, k_base, value, (keys <= q_abs) & (keys >= q_abs - 128))
+    out_dist, lse_dist = _attention_ref(q_group, k_group, value, keys < q_abs - 128)
+
+    out, lse = prefill.fa4_cute_prefill_sm90_jetlong_fused(
+        q_base, q_group, k_base, k_group, value,
+        seqstart_q=torch.tensor([seqstart], device="cuda", dtype=torch.int32),
+        window_size_left=128, tile_m=tile_m,
+    )
+    _assert_allclose(out, _merge_ref(out_near, lse_near, out_dist, lse_dist), atol=1e-1)
+    _assert_allclose(lse, torch.logaddexp(lse_near, lse_dist), atol=1e-1)
 
 
 @torch.inference_mode()

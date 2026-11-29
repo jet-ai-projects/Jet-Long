@@ -21,11 +21,10 @@
 # which caps every evaluated phase at <= w (the pretrained window) and removes OOD
 # phase drift on the high-frequency channels; the local window keeps exact base RoPE.
 #
-# This variant computes the local and distant attention with a fused
-# FlashAttention-4 / CuTe SM90 kernel (jetlm/kernels) rather than a multi-call
-# FlashAttention merge:
-#   prefill — one block-sparse call over the local (base RoPE) and distant (grouped
-#             RoPE) regions, merged once in fp32.
+# This variant computes the local and distant attention with FlashAttention-4 /
+# CuTe SM90 kernels (jetlm/kernels):
+#   prefill — native local and causal calls, or a packed sparse call for custom
+#             geometry, with an LSE merge of the two regions.
 #   decode  — one streaming-softmax kernel over the nearby and distant regions.
 # Requires the flash_attn.cute runtime; inference-only.
 
@@ -380,10 +379,9 @@ class Qwen3JetLongFusedAttention(nn.Module):
 
             scale = self.scaling
 
-            # Fused prefill: the disjoint local-window (base RoPE) + distant
-            # (grouped RoPE) partition is computed in a single block-sparse FA4
-            # CuTe call and merged via the fused LSE kernel. Inference-only;
-            # left-padded batches are unsupported (raises if has_any_pad).
+            # Fused prefill computes disjoint local-window (base RoPE) and distant
+            # (grouped RoPE) attention and merges them via the fused LSE kernel.
+            # Inference-only. The backend raises for left-padded batches.
             from jetlm.kernels.cute_jetlong_backend import fused_jetlong_prefill
 
             attn_output = fused_jetlong_prefill(

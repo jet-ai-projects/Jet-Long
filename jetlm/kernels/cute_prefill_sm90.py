@@ -109,6 +109,64 @@ def _get_block_sparse_tensors(
     return cached
 
 
+def _native_prefill(
+    q_base: torch.Tensor,
+    q_group: torch.Tensor,
+    k_base: torch.Tensor,
+    k_group: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    window_size_left: int,
+    softmax_scale: float,
+    deterministic: bool,
+    heads_per_kv: int,
+):
+    from flash_attn.cute.interface import _flash_attn_fwd, flash_attn_func
+
+    seqlen_q = q_base.shape[1]
+    seqlen_k = k_base.shape[1]
+    pack_gqa = heads_per_kv > 1
+    out_near, lse_near = flash_attn_func(
+        q_base, k_base, value,
+        window_size=(min(window_size_left, seqlen_k - 1), 0),
+        softmax_scale=softmax_scale,
+        pack_gqa=pack_gqa,
+        deterministic=deterministic,
+        return_lse=True,
+    )
+    # With right alignment the strict distant bound is q_idx + distant_k - Q.
+    distant_k = seqlen_k - window_size_left - 1
+    if distant_k <= 0:
+        return out_near, lse_near
+
+    # FA4 b10 SM90 enters the dense mainloop even for a fully masked Q tile.
+    # Omit complete empty tiles and preserve the causal diagonal by slicing Q.
+    # Partially masked first tiles still have at least one valid K block.
+    rows_per_tile = 128 // heads_per_kv
+    empty_rows = max(0, seqlen_q - distant_k)
+    skip = empty_rows // rows_per_tile * rows_per_tile
+    k_distant = k_group[:, :distant_k]
+    v_distant = value[:, :distant_k]
+    if skip:
+        out_dist = torch.empty_like(out_near)
+        lse_dist = torch.empty_like(lse_near)
+        out_dist[:, :skip].zero_()
+        lse_dist[..., :skip].fill_(-math.inf)
+        # Write the live suffix directly into the merge layout, including B2 strides.
+        _flash_attn_fwd(
+            q_group[:, skip:], k_distant, v_distant,
+            causal=True, softmax_scale=softmax_scale, pack_gqa=pack_gqa, return_lse=True,
+            out=out_dist[:, skip:], lse=lse_dist[..., skip:],
+        )
+    else:
+        out_dist, lse_dist = flash_attn_func(
+            q_group, k_distant, v_distant,
+            causal=True, softmax_scale=softmax_scale, pack_gqa=pack_gqa,
+            deterministic=deterministic, return_lse=True,
+        )
+    return merge2_bshd(out_near, lse_near, out_dist, lse_dist), torch.logaddexp(lse_near, lse_dist)
+
+
 def fa4_cute_prefill_sm90_jetlong_fused(
     q_base: torch.Tensor,
     q_group: torch.Tensor,
@@ -188,6 +246,30 @@ def fa4_cute_prefill_sm90_jetlong_fused(
     else:
         seqstart_scalar = int(seqstart_q_scalar)
 
+    softmax_scale = softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(q_base.shape[-1])
+    window_size_left = int(window_size_left)
+    heads_per_kv = q_base.shape[2] // k_base.shape[2]
+    qkv = (q_base, q_group, k_base, k_group, value)
+    if (
+        (tile_m, tile_n) == (128, 128)
+        and q_base.shape[-1] == 128
+        and heads_per_kv in (1, 2, 4)
+        and 0 < seqlen_q <= seqlen_k
+        and seqstart_scalar == seqlen_k - seqlen_q
+        and window_size_left >= 0
+        and math.isfinite(softmax_scale)
+        and softmax_scale > 0
+        and all(t.data_ptr() % 16 == 0 for t in qkv)
+        and not (torch.is_grad_enabled() and any(t.requires_grad for t in qkv))
+    ):
+        return _native_prefill(
+            *qkv,
+            window_size_left=window_size_left,
+            softmax_scale=softmax_scale,
+            deterministic=deterministic,
+            heads_per_kv=heads_per_kv,
+        )
+
     q_packed = torch.cat((q_base, q_group), dim=1).contiguous()
     k_packed = torch.cat((k_base, k_group), dim=1).contiguous()
     v_packed = torch.cat((value, value), dim=1).contiguous()
@@ -205,7 +287,7 @@ def fa4_cute_prefill_sm90_jetlong_fused(
         q_packed,
         k_packed,
         v_packed,
-        softmax_scale=softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(q_base.shape[-1]),
+        softmax_scale=softmax_scale,
         causal=False,
         deterministic=deterministic,
         mask_mod=_make_mask_mod(seqlen_q, seqlen_k, seqstart_scalar, window_size_left),
