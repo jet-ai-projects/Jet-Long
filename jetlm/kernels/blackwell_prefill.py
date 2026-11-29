@@ -29,9 +29,12 @@ def _native_fa4():
 
 
 def _fa4_causal_attention(q, k, v, scale, window=(-1, -1)):
+    distant = window == (-1, -1)
+    # Short cached chunks need more CTAs than a single distant split provides.
+    num_splits = 0 if distant and q.size(1) <= 256 else 1
     return _native_fa4()(
         q, k, v, softmax_scale=scale, causal=True,
-        window_size=(None, None) if window == (-1, -1) else window, return_lse=True,
+        window_size=(None, None) if distant else window, num_splits=num_splits, return_lse=True,
     )
 
 
