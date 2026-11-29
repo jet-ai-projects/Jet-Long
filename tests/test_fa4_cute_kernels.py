@@ -762,17 +762,21 @@ def test_fa4_cute_prefill_rejects_unsupported_metadata():
 
 
 @pytest.mark.parametrize(
-    ("dtype", "num_heads", "prompt_length", "window", "position_offset", "steps", "direct_calls", "packed_lengths"),
+    ("dtype", "num_heads", "prompt_length", "window", "position_offsets", "steps", "direct_calls", "packed_lengths"),
     [
         # Base attention, short extended, direct, then an explicit mask.
-        (torch.bfloat16, 16, 32766, 32767, 0, 4, [(32769, 30720, 2)], [30719, 30721]),
+        (torch.bfloat16, 16, 32766, 32767, (0,), 4, [(32769, 30720, 2)], [30719, 30721]),
         # Custom position IDs advance the split and rotary group ahead of the cache index.
-        (torch.float16, 32, 65534, 32768, 1, 2, [(65535, 63487, 2), (65536, 63488, 3)], []),
+        (torch.float16, 32, 65534, 32768, (1,), 2, [(65535, 63487, 2), (65536, 63488, 3)], []),
+        (torch.bfloat16, 16, 32766, 32767, (0, 0), 4, [(32769, 30720, 2)], [30719, 30721]),
+        # Distinct logical queries, then a physical cache-position mismatch.
+        (torch.float16, 32, 65533, 32768, (1, 2), 3, [(65534, 63487, 2), (65535, 63488, 3)], [63489]),
     ],
+    ids=["b1-default", "b1-custom", "b2-default", "b2-custom"],
 )
 @torch.inference_mode()
 def test_qwen3_jetlong_direct_decode_dispatch_and_parity(
-    monkeypatch, dtype, num_heads, prompt_length, window, position_offset, steps, direct_calls, packed_lengths
+    monkeypatch, dtype, num_heads, prompt_length, window, position_offsets, steps, direct_calls, packed_lengths
 ):
     _require_fa4_sm90()
     from transformers import Qwen3Config
@@ -791,10 +795,11 @@ def test_qwen3_jetlong_direct_decode_dispatch_and_parity(
     torch.manual_seed(123)
     model = Qwen3JetLongFusedForCausalLM(config).to(device="cuda", dtype=dtype).eval()
     g = torch.Generator(device="cuda").manual_seed(2026)
-    shape = (1, 8, prompt_length, 128)
+    batch = len(position_offsets)
+    shape = (batch, 8, prompt_length, 128)
     past_k = torch.randn(shape, generator=g, device="cuda", dtype=dtype)
     past_v = torch.randn(shape, generator=g, device="cuda", dtype=dtype)
-    tokens = torch.arange(steps, device="cuda").view(1, -1)
+    tokens = torch.arange(batch * steps, device="cuda").view(batch, steps)
     packed, launches, table_args = [], [], []
     cache = None
     packed_decode = backend.fused_jetlong_decode
@@ -823,11 +828,14 @@ def test_qwen3_jetlong_direct_decode_dispatch_and_parity(
         for step in range(steps):
             pos = prompt_length + step
             inputs = {}
-            if position_offset:
-                inputs["position_ids"] = torch.tensor([[pos + position_offset]], device="cuda")
+            if any(position_offsets):
+                inputs["position_ids"] = torch.tensor([[pos + offset] for offset in position_offsets], device="cuda")
+                if batch == 2:
+                    physical_pos = pos + int(step == steps - 1)
+                    inputs["cache_position"] = torch.tensor([physical_pos], device="cuda")
             if num_heads == 16 and step == steps - 1:
-                inputs["attention_mask"] = torch.ones(1, pos + 1, device="cuda", dtype=torch.long)
-                inputs["attention_mask"][0, 0] = 0
+                inputs["attention_mask"] = torch.ones(batch, pos + 1, device="cuda", dtype=torch.long)
+                inputs["attention_mask"][:, 0] = 0
             keys, values = cache.layers[0].keys, cache.layers[0].values
             out = model(
                 input_ids=tokens[:, step : step + 1], past_key_values=cache, use_cache=True,
@@ -855,3 +863,33 @@ def test_qwen3_jetlong_direct_decode_dispatch_and_parity(
     for step, (actual, expected) in enumerate(zip(actual_logits, packed_logits, strict=True)):
         atol = 0.07 if prompt_length + step + 1 in direct_lengths else 0.0
         torch.testing.assert_close(actual, expected, atol=atol, rtol=0)
+
+
+@pytest.mark.parametrize(("dtype", "heads", "split_tokens", "block_n"), [
+    (torch.bfloat16, 16, 512, 32),
+    (torch.float16, 32, 1024, 64),
+])
+@torch.inference_mode()
+def test_direct_decode_batch_rows_with_independent_cache_strides(dtype, heads, split_tokens, block_n):
+    _require_fa4_sm90()
+    from jetlm.kernels.direct_decode_sm90 import correction_tables, direct_decode
+
+    length, boundary, group = 1107, 1025, 3
+    torch.manual_seed(12)
+    q_base = torch.randn(2, 1, heads, 128, device="cuda", dtype=dtype)
+    inv_freq = torch.rand(64, device="cuda", dtype=torch.float32)
+    q_pos = torch.tensor([[length - 1], [length + 5]], device="cuda", dtype=torch.float32)
+    delta_q = torch.floor(q_pos / group) - q_pos
+    q_group = _correction_rotate_ref(q_base.transpose(1, 2), delta_q, inv_freq).transpose(1, 2).contiguous()
+    key = torch.randn(4, 8, 2 * length, 128, device="cuda", dtype=dtype)[::2, :, ::2, :]
+    value = torch.randn(length, 4, 8, 128, device="cuda", dtype=dtype)[:, 1::2].permute(1, 2, 0, 3)
+    cos, sin = correction_tables(boundary, group, inv_freq, dtype)
+    options = dict(boundary=boundary, split_tokens=split_tokens, block_n=block_n)
+
+    out, lse = direct_decode(q_base, q_group, key, value, cos, sin, **options)
+    for sample in (slice(0, 1), slice(1, 2)):
+        expected, expected_lse = direct_decode(
+            q_base[sample], q_group[sample], key[sample], value[sample], cos, sin, **options,
+        )
+        _assert_allclose(out[sample], expected, atol=2e-3)
+        _assert_allclose(lse[sample], expected_lse, atol=2e-5, rtol=1e-5)

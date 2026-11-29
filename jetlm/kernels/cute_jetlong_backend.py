@@ -190,9 +190,10 @@ def try_direct_jetlong_decode(
     if (
         training or has_any_pad or not query_base.is_cuda
         or query_base.dtype not in (torch.bfloat16, torch.float16)
-        or query_base.shape not in ((1, 1, 16, 128), (1, 1, 32, 128))
+        or query_base.ndim != 4 or query_base.shape[0] not in (1, 2)
+        or query_base.shape[1:] not in ((1, 16, 128), (1, 32, 128))
         or query_group.shape != query_base.shape
-        or key.ndim != 4 or key.shape[:2] != (1, 8) or key.shape[-1] != 128
+        or key.ndim != 4 or key.shape[:2] != (query_base.shape[0], 8) or key.shape[-1] != 128
         or value.shape != key.shape
         or not 32769 <= key.shape[2] <= 262144 or not 0 < boundary < key.shape[2]
         or group_size < 1 or inv_freq.shape != (64,) or inv_freq.device != query_base.device
@@ -206,8 +207,9 @@ def try_direct_jetlong_decode(
         for t in tensors
     ):
         return None
-    # A 16-byte-aligned base and row strides permit vectorized BF16/FP16 loads.
-    if any(t.stride(-1) != 1 or any(s <= 0 or s % 8 for s in t.stride()[1:3]) for t in (key, value)):
+    # A 16-byte-aligned base and strides permit vectorized BF16/FP16 loads.
+    first_stride = 0 if query_base.shape[0] == 2 else 1
+    if any(t.stride(-1) != 1 or any(s <= 0 or s % 8 for s in t.stride()[first_stride:3]) for t in (key, value)):
         return None
     if torch.is_grad_enabled() and any(t.requires_grad for t in (*tensors, inv_freq)):
         return None
@@ -221,7 +223,7 @@ def try_direct_jetlong_decode(
             raise
         return None
 
-    # B1 fallback reconstructs the distant positions from the logical cache slots.
+    # With no left padding, distant K correction uses the same physical positions for both samples.
     cos, sin = correction_tables(boundary, group_size, inv_freq, query_base.dtype)
     split_tokens, block_n = (512, 32) if query_base.shape[2] == 16 else (1024, 64)
     out, _ = direct_decode(

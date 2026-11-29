@@ -43,7 +43,8 @@ def _direct_decode_partials(
     q_base, q_group, key, value, cos, sin, partial, maxima, normalizers,
     length, boundary, distant_splits, splits,
     k_head_stride, v_head_stride, k_seq_stride, v_seq_stride,
-    GQA: tl.constexpr, SCALE_LOG2: tl.constexpr,
+    k_batch_stride, v_batch_stride,
+    BATCHED: tl.constexpr, GQA: tl.constexpr, SCALE_LOG2: tl.constexpr,
     SPLIT_TOKENS: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
     kv_head = tl.program_id(0)
@@ -56,8 +57,13 @@ def _direct_decode_partials(
     heads = tl.arange(0, 16)
     channels = tl.arange(0, 128)
     half = tl.arange(0, 64)
-    query_head = kv_head * GQA + heads
-    q_pos = query_head[:, None] * 128 + half[None, :]
+    query_row = kv_head * GQA + heads
+    if BATCHED:
+        sample = tl.program_id(2)
+        query_row += sample * (8 * GQA)
+        key += sample.to(tl.int64) * k_batch_stride
+        value += sample.to(tl.int64) * v_batch_stride
+    q_pos = query_row[:, None] * 128 + half[None, :]
     q = q_group if is_distant else q_base
     q_lo = tl.load(q + q_pos, heads[:, None] < GQA, other=0)
     q_hi = tl.load(q + q_pos + 64, heads[:, None] < GQA, other=0)
@@ -95,7 +101,7 @@ def _direct_decode_partials(
         acc = tl.dot(p.to(v_tile.dtype), v_tile, acc * rescale[:, None])
         m = next_m
 
-    row = query_head * splits + split
+    row = query_row * splits + split
     tl.store(maxima + row, m, heads < GQA)
     tl.store(normalizers + row, l, heads < GQA)
     tl.store(partial + row[:, None] * 128 + channels[None, :], acc, heads[:, None] < GQA)
@@ -105,12 +111,12 @@ def _direct_decode_partials(
 def _merge_direct_decode(
     partial, maxima, normalizers, out, lse, splits, BLOCK_SPLITS: tl.constexpr, BLOCK_D: tl.constexpr,
 ):
-    head = tl.program_id(0)
+    query_row = tl.program_id(0)
     channel_block = tl.program_id(1)
     split = tl.arange(0, BLOCK_SPLITS)
     channels = channel_block * BLOCK_D + tl.arange(0, BLOCK_D)
     valid = split < splits
-    row = head * splits + split
+    row = query_row * splits + split
     m = tl.load(maxima + row, valid, other=-float("inf"))
     l = tl.load(normalizers + row, valid, other=0)
     global_m = tl.max(m, axis=0)
@@ -118,8 +124,8 @@ def _merge_direct_decode(
     total_l = tl.sum(l * weight, axis=0)
     acc = tl.load(partial + row[:, None] * 128 + channels[None, :], valid[:, None], other=0)
     result = tl.sum(acc * weight[:, None], axis=0) / total_l
-    tl.store(out + head * 128 + channels, result)
-    tl.store(lse + head, (global_m + tl.log2(total_l)) * 0.6931471805599453, channel_block == 0)
+    tl.store(out + query_row * 128 + channels, result)
+    tl.store(lse + query_row, (global_m + tl.log2(total_l)) * 0.6931471805599453, channel_block == 0)
 
 
 def direct_decode(
@@ -134,18 +140,21 @@ def direct_decode(
     split_tokens: int = 512,
     block_n: int = 32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """SM90, unpadded B1/HKV8/GQA2 or 4/D128, finite BF16 or FP16 inference inputs.
+    """SM90, unpadded B1 or B2, HKV8/GQA2 or 4/D128, finite BF16 or FP16 inputs.
 
     Q inputs are contiguous BSHD with S=1. K/V contain the current token and use
     logical BHSD with independent positive strides and contiguous channels.
-    Cos/sin are contiguous (boundary, 64) tensors in Q's dtype. The caller
-    supplies the existing model's partition boundary and grouped query.
+    Cos/sin are contiguous (boundary, 64) tensors in Q's dtype, shared across
+    samples. The caller supplies the model's partition boundary and grouped query.
     Returns (B, 1, Hq, 128) and natural-log LSE (B, Hq, 1).
     """
-    if query_base.shape not in ((1, 1, 16, 128), (1, 1, 32, 128)) or query_group.shape != query_base.shape:
-        raise ValueError("Expected B1/S1/D128 matching queries with 16 or 32 query heads")
-    if key.ndim != 4 or key.shape[:2] != (1, 8) or key.shape[-1] != 128 or value.shape != key.shape:
-        raise ValueError("Expected matching BHSD K/V with B1/HKV8/D128")
+    if (query_base.ndim != 4 or query_base.shape[0] not in (1, 2)
+            or query_base.shape[1:] not in ((1, 16, 128), (1, 32, 128))
+            or query_group.shape != query_base.shape):
+        raise ValueError("Expected B1 or B2/S1/D128 matching queries with 16 or 32 query heads")
+    batch, _, heads, _ = query_base.shape
+    if key.ndim != 4 or key.shape[:2] != (batch, 8) or key.shape[-1] != 128 or value.shape != key.shape:
+        raise ValueError("Expected matching BHSD K/V with the query batch size and HKV8/D128")
     if (not query_base.is_cuda or query_base.dtype not in (torch.bfloat16, torch.float16)
             or any(t.device != query_base.device or t.dtype != query_base.dtype
                    for t in (query_group, key, value, cos, sin))):
@@ -154,8 +163,9 @@ def direct_decode(
         raise ValueError("Expected contiguous queries and correction tables")
     if any(t.is_neg() for t in (query_base, query_group, key, value, cos, sin)):
         raise ValueError("Expected tensors without PyTorch's lazy negative bit")
-    if any(t.stride(-1) != 1 or min(t.stride()[1:3]) < 1 for t in (key, value)):
-        raise ValueError("Expected positive K/V head and sequence strides and contiguous channels")
+    first_stride = 0 if batch == 2 else 1
+    if any(t.stride(-1) != 1 or min(t.stride()[first_stride:3]) < 1 for t in (key, value)):
+        raise ValueError("Expected positive K/V strides and contiguous channels")
 
     length = key.shape[2]
     if not 0 < boundary < length or cos.shape != (boundary, 64) or sin.shape != cos.shape:
@@ -169,24 +179,26 @@ def direct_decode(
 
     distant_splits = triton.cdiv(boundary, split_tokens)
     splits = distant_splits + triton.cdiv(length - boundary, split_tokens)
-    heads = query_base.shape[2]
-    grid = (8, splits)
-    partial = torch.empty((heads, splits, 128), device=query_base.device, dtype=torch.float32)
-    maxima = partial.new_empty((heads, splits))
+    batched = batch == 2
+    grid = (8, splits, batch) if batched else (8, splits)
+    rows = batch * heads
+    partial = torch.empty((rows, splits, 128), device=query_base.device, dtype=torch.float32)
+    maxima = partial.new_empty((rows, splits))
     normalizers = torch.empty_like(maxima)
     out = torch.empty_like(query_base)
-    lse = partial.new_empty((1, heads, 1))
+    lse = partial.new_empty((batch, heads, 1))
     with torch.cuda.device(query_base.device):
         _direct_decode_partials[grid](
             query_base, query_group, key, value, cos, sin, partial, maxima, normalizers,
             length, boundary, distant_splits, splits,
             key.stride(1), value.stride(1), key.stride(2), value.stride(2),
-            heads // 8, math.log2(math.e) / math.sqrt(128), split_tokens, block_n,
+            key.stride(0) if batched else None, value.stride(0) if batched else None,
+            batched, heads // 8, math.log2(math.e) / math.sqrt(128), split_tokens, block_n,
             num_warps=4, num_stages=1, enable_fp_fusion=False,
         )
         # Channel tiles keep the largest split reductions within the register budget.
         merge_channels = 16 if splits > 512 else 32
-        _merge_direct_decode[(heads, 128 // merge_channels)](
+        _merge_direct_decode[(rows, 128 // merge_channels)](
             partial, maxima, normalizers, out, lse, splits, triton.next_power_of_2(splits), merge_channels,
             num_warps=8 if splits > 128 else 4,
         )
