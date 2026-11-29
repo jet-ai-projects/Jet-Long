@@ -435,24 +435,31 @@ class Qwen3JetLongFusedAttention(nn.Module):
             idx_range_d = torch.arange(boundary, device=device, dtype=torch.float32)
             k_pos_distant_2d = (idx_range_d.unsqueeze(0) - pad_counts_f.unsqueeze(-1)).clamp(min=0)
             delta_k_distant_2d = torch.floor(k_pos_distant_2d / G) - k_pos_distant_2d
-            k_distant_group = correction_rotate_per_sample(
-                k_distant_base, delta_k_distant_2d, inv_freq, dtype
-            )
 
-            k_nearby           = k_nearby_base.transpose(1, 2)
-            v_nearby           = v_nearby_base.transpose(1, 2)
-            k_distant_group_fa = k_distant_group.transpose(1, 2)
-            v_distant          = v_distant_base.transpose(1, 2)
+            from jetlm.kernels.cute_jetlong_backend import fused_jetlong_decode, prepare_decode_distant_key
+
+            k_distant_group_fa = prepare_decode_distant_key(
+                k_distant_base, delta_k_distant_2d, inv_freq, dtype,
+                has_any_pad=has_any_pad, training=self.training,
+            )
+            distant_k_is_bucketed = k_distant_group_fa is not None
+            if k_distant_group_fa is None:
+                k_distant_group_fa = correction_rotate_per_sample(
+                    k_distant_base, delta_k_distant_2d, inv_freq, dtype
+                ).transpose(1, 2)
+
+            k_nearby = k_nearby_base.transpose(1, 2)
+            v_nearby = v_nearby_base.transpose(1, 2)
+            v_distant = v_distant_base.transpose(1, 2)
 
             # Fused decode: near (base RoPE, sliding window) + distant (grouped
             # RoPE) attention streamed through one online-softmax accumulation in
             # a single CuTe kernel. Inference-only; left-padded batches unsupported.
-            from jetlm.kernels.cute_jetlong_backend import fused_jetlong_decode
-
             attn_output = fused_jetlong_decode(
                 q_base_fa, q_group_fa, k_nearby, v_nearby, k_distant_group_fa, v_distant,
                 inv_freq=inv_freq, group_size=G,
                 has_any_pad=has_any_pad, training=self.training,
+                distant_k_is_bucketed=distant_k_is_bucketed,
             )
 
         # (B, 1, num_heads, D) -> (B, 1, hidden_size)

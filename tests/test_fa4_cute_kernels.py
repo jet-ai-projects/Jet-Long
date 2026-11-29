@@ -77,6 +77,48 @@ def _assert_allclose(actual: torch.Tensor, expected: torch.Tensor, *, atol: floa
     assert torch.allclose(actual.float(), expected.float(), atol=atol, rtol=rtol), f"max_diff={diff}"
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    ("length", "group", "position_rows"), [(17, 2, 1), (17, 2, 2), (32768, 2, 2), (32769, 3, 2), (129024, 5, 2)]
+)
+@torch.inference_mode()
+def test_decode_distant_key_pack_matches_staged_rounding(monkeypatch, dtype, length, group, position_rows):
+    _require_fa4_sm90()
+    from jetlm.kernels.cute_jetlong_backend import prepare_decode_distant_key
+
+    monkeypatch.delenv("JETLM_JETLONG_FUSED_DECODE", raising=False)
+    batch, heads, dim = 2, 3, 128
+    generator = torch.Generator(device="cuda").manual_seed(2026)
+    storage = torch.randn(batch, length + 5, heads * 2, dim, generator=generator, device="cuda").to(dtype)
+    key = storage[:, 2 : length + 2, ::2].transpose(1, 2)
+    assert not key.is_contiguous()
+
+    pos = torch.arange(length, device="cuda", dtype=torch.float32).unsqueeze(0)
+    pos = pos + torch.arange(position_rows, device="cuda", dtype=torch.float32)[:, None] * group
+    delta = torch.floor(pos / group) - pos
+    inv_freq = 1.0 / (1000000.0 ** (torch.arange(0, dim, 2, device="cuda", dtype=torch.float32) / dim))
+    expected = _correction_rotate_ref(key, delta, inv_freq)
+
+    # Check that the inputs distinguish eager staging from a single cast after the sum.
+    sample = key[:, :, :17]
+    angles = delta[:, :17, None] * inv_freq
+    emb = torch.cat((angles, angles), dim=-1)
+    cos, sin = (x.to(dtype).float().unsqueeze(1) for x in (emb.cos(), emb.sin()))
+    one_cast = (sample.float() * cos + _rotate_half(sample.float()) * sin).to(dtype)
+    assert not torch.equal(expected[:, :, :17], one_cast)
+
+    packed = prepare_decode_distant_key(key, delta, inv_freq, dtype, has_any_pad=False, training=False)
+    padded = ((length + 8191) // 8192) * 8192
+    assert packed.shape == (batch, padded, heads, dim)
+    assert packed.dtype == dtype and packed.device == key.device
+    assert packed.is_contiguous()
+    assert torch.equal(packed[:, :length].view(torch.int16), expected.transpose(1, 2).view(torch.int16))
+    assert torch.count_nonzero(packed[:, length:].view(torch.int16)).item() == 0
+
+    monkeypatch.setenv("JETLM_JETLONG_FUSED_DECODE", "ref")
+    assert prepare_decode_distant_key(key, delta, inv_freq, dtype, has_any_pad=False, training=False) is None
+
+
 def _tiny_jetlong_model():
     # The jetlong_fused variant always runs the fused CuTe kernel (no backend knob).
     from transformers import AutoConfig, AutoModelForCausalLM
@@ -212,6 +254,51 @@ def test_qwen3_jetlong_fused_backend_decode_matches_torch_native():
     )
 
     _assert_allclose(actual, expected, atol=1.2e-1)
+
+
+@pytest.mark.parametrize("prompt_length", [127, 255])
+@torch.inference_mode()
+def test_qwen3_jetlong_decode_pack_matches_eager_cache_path(monkeypatch, prompt_length):
+    _require_fa4_sm90()
+    from jetlm.kernels import cute_jetlong_backend as backend
+
+    monkeypatch.delenv("JETLM_JETLONG_FUSED_DECODE", raising=False)
+    model = _tiny_jetlong_model()
+    tokens = torch.arange(2 * (prompt_length + 3), device="cuda").reshape(2, -1) % model.config.vocab_size
+    pack = backend.prepare_decode_distant_key
+    packed_lengths = []
+
+    def track_pack(key, *args, **kwargs):
+        out = pack(key, *args, **kwargs)
+        assert out is not None
+        packed_lengths.append(key.shape[2])
+        return out
+
+    def forward_steps():
+        out = model(input_ids=tokens[:, :prompt_length], use_cache=True, logits_to_keep=1)
+        logits = [out.logits]
+        cache = out.past_key_values
+        for pos in range(prompt_length, tokens.shape[1]):
+            keys, values = cache.layers[0].keys, cache.layers[0].values
+            out = model(input_ids=tokens[:, pos : pos + 1], past_key_values=cache, use_cache=True, logits_to_keep=1)
+            cache = out.past_key_values
+            assert cache.get_seq_length() == pos + 1
+            assert torch.equal(cache.layers[0].keys[:, :, :pos], keys)
+            assert torch.equal(cache.layers[0].values[:, :, :pos], values)
+            logits.append(out.logits)
+        return logits, cache.layers[0].keys, cache.layers[0].values
+
+    monkeypatch.setattr(backend, "prepare_decode_distant_key", track_pack)
+    actual_logits, actual_k, actual_v = forward_steps()
+    w, near = model.config.jetlong["w"], model.config.jetlong["w_0"]
+    assert packed_lengths == [pos - near for pos in range(prompt_length, tokens.shape[1]) if pos >= w]
+
+    monkeypatch.setattr(backend, "prepare_decode_distant_key", lambda *args, **kwargs: None)
+    eager_logits, eager_k, eager_v = forward_steps()
+    assert torch.equal(actual_k, eager_k)
+    assert torch.equal(actual_v, eager_v)
+    for actual, eager in zip(actual_logits, eager_logits, strict=True):
+        torch.testing.assert_close(actual, eager, rtol=0, atol=0)
 
 
 @torch.inference_mode()

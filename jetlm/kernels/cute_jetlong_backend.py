@@ -39,6 +39,42 @@ def _pad_seq(x: torch.Tensor, target_len: int) -> torch.Tensor:
     return torch.cat([x, pad], dim=1).contiguous()
 
 
+def prepare_decode_distant_key(
+    key: torch.Tensor,
+    delta_positions: torch.Tensor,
+    inv_freq: torch.Tensor,
+    dtype: torch.dtype,
+    *,
+    has_any_pad: bool,
+    training: bool,
+) -> torch.Tensor | None:
+    """Pack base-rotated distant K, or leave correction to the eager caller."""
+    batch, _, length, dim = key.shape
+    if (
+        training or has_any_pad or _use_reference_decode()
+        or not key.is_cuda or key.dtype != dtype or dtype not in (torch.bfloat16, torch.float16)
+        or not all(key.shape) or dim % 2 or key.stride(-1) != 1
+        or delta_positions.shape not in ((1, length), (batch, length)) or inv_freq.numel() != dim // 2
+    ):
+        return None
+    if torch.is_grad_enabled() and (key.requires_grad or delta_positions.requires_grad or inv_freq.requires_grad):
+        return None
+
+    try:
+        from jetlm.kernels.rotary_pack import pack_rotary_bshd
+    except ModuleNotFoundError as exc:
+        if exc.name != "triton":
+            raise
+        return None
+
+    # Use the same FP32 angle and trigonometry as eager RoPE. Keep shared
+    # positions in one coefficient row for all samples.
+    angles = (delta_positions.float().unsqueeze(-1) * inv_freq.float().view(1, 1, -1)).contiguous()
+    cos = angles.cos().to(dtype)
+    sin = angles.sin().to(dtype)
+    return pack_rotary_bshd(key, cos, sin, _round_up(length, _DECODE_DISTANT_BUCKET))
+
+
 def fused_jetlong_prefill(
     query_base: torch.Tensor,
     query_group: torch.Tensor,
@@ -106,6 +142,10 @@ def _reference_jetlong_decode(query_base, query_group, key_near, value_near, key
     return (out_near * wn + out_dist * wd).to(query_base.dtype)
 
 
+def _use_reference_decode() -> bool:
+    return os.environ.get("JETLM_JETLONG_FUSED_DECODE", "kernel") == "ref"
+
+
 def fused_jetlong_decode(
     query_base: torch.Tensor,
     query_group: torch.Tensor,
@@ -118,20 +158,22 @@ def fused_jetlong_decode(
     group_size: int,
     has_any_pad: bool,
     training: bool,
+    distant_k_is_bucketed: bool = False,
 ) -> torch.Tensor:
     if training:
         raise RuntimeError("JetLong backend 'fused' is inference-only")
     if has_any_pad:
         raise RuntimeError("JetLong backend 'fused' does not support left-padded decode batches")
-    if key_distant_group.shape[1] == 0:
+    distant_len = value_distant.shape[1] if distant_k_is_bucketed else key_distant_group.shape[1]
+    if distant_len == 0:
         raise RuntimeError("JetLong backend 'fused' requires a non-empty distant decode region")
 
     # Decode through the fused CuTe kernel. The pure-PyTorch near+distant LSE-merge
     # reference (cheap since q_len == 1) remains available via
     # JETLM_JETLONG_FUSED_DECODE=ref as a correctness oracle / fallback.
-    if os.environ.get("JETLM_JETLONG_FUSED_DECODE", "kernel") == "ref":
+    if _use_reference_decode():
         return _reference_jetlong_decode(
-            query_base, query_group, key_near, value_near, key_distant_group, value_distant
+            query_base, query_group, key_near, value_near, key_distant_group[:, :distant_len], value_distant
         )
 
     from jetlm.kernels.cute_decode_sm90 import fa4_cute_decode_sm90_jetlong_fused
@@ -139,11 +181,10 @@ def fused_jetlong_decode(
     batch, _, num_heads, _ = query_base.shape
     tile_n = 128
     near_len = key_near.shape[1]
-    distant_len = key_distant_group.shape[1]
     # Pad the distant K/V up to a bucket so the compile key is stable across decode steps;
     # the true length is passed via seqused_distant and the kernel masks the padding.
     distant_padded = _round_up(distant_len, _DECODE_DISTANT_BUCKET)
-    key_distant_b = _pad_seq(key_distant_group, distant_padded)
+    key_distant_b = key_distant_group if distant_k_is_bucketed else _pad_seq(key_distant_group, distant_padded)
     value_distant_b = _pad_seq(value_distant, distant_padded)
     num_splits = min(4, max(1, math.ceil((near_len + distant_len) / tile_n)))
     out, _ = fa4_cute_decode_sm90_jetlong_fused(
