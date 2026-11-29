@@ -360,12 +360,20 @@ class Qwen3JetLongAttention(nn.Module):
 
         seq_len = query_base.shape[2]
         total_kv_len = key_base.shape[2]
+        dense_boundary = total_kv_len - 1 - w_0
+        use_shared_coefficients = (
+            seq_len == 1
+            and decode_key_coefficients is not None
+            and attention_mask is None
+            and decode_key_coefficients.cos.shape[0] == dense_boundary
+        )
 
         # O(1) pad detection: position_ids[b, -1] is sample b's last real position.
         # For fresh prefill: pad_b = (total_kv_len - 1) - last_real_pos = # of left-pads.
         # For chunked prefill & decode: the same identity holds because each chunk's
         # last position_ids element is the most recent real position in cache.
-        if position_ids is not None and B > 1:
+        # The model already verified canonical positions for shared coefficients.
+        if position_ids is not None and B > 1 and not use_shared_coefficients:
             pad_counts_kv = (total_kv_len - 1 - position_ids[:, -1]).clamp(min=0).long()
             has_any_pad = bool((pad_counts_kv > 0).any().item())
         else:
@@ -531,12 +539,6 @@ class Qwen3JetLongAttention(nn.Module):
         # for samples that had left-padding during prefill. Use varlen FA on
         # the distant branch; nearby is past the pad region so regular FA is OK.
 
-        dense_boundary = total_kv_len - 1 - w_0
-        use_shared_coefficients = (
-            decode_key_coefficients is not None
-            and not has_any_pad
-            and decode_key_coefficients.cos.shape[0] == dense_boundary
-        )
         if use_shared_coefficients:
             boundary = dense_boundary
         else:
