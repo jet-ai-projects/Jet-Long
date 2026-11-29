@@ -39,6 +39,70 @@ def _pad_seq(x: torch.Tensor, target_len: int) -> torch.Tensor:
     return torch.cat([x, pad], dim=1).contiguous()
 
 
+def prepare_decode_distant_key(
+    key: torch.Tensor,
+    delta_positions: torch.Tensor,
+    inv_freq: torch.Tensor,
+    dtype: torch.dtype,
+    *,
+    has_any_pad: bool,
+    training: bool,
+) -> torch.Tensor | None:
+    """Pack base-rotated distant K, or leave correction to the eager caller."""
+    packed_key, _ = prepare_decode_distant_kv(
+        key, None, delta_positions, inv_freq, dtype, has_any_pad=has_any_pad, training=training,
+    )
+    return packed_key
+
+
+def prepare_decode_distant_kv(
+    key: torch.Tensor,
+    value: torch.Tensor | None,
+    delta_positions: torch.Tensor,
+    inv_freq: torch.Tensor,
+    dtype: torch.dtype,
+    *,
+    has_any_pad: bool,
+    training: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Pack distant K and eligible raw V into contiguous CuTe buckets."""
+    batch, _, length, dim = key.shape
+    if (
+        training or has_any_pad or _use_reference_decode()
+        or not key.is_cuda or key.dtype != dtype or dtype not in (torch.bfloat16, torch.float16)
+        or not all(key.shape) or dim % 2 or key.stride(-1) != 1
+        or delta_positions.shape not in ((1, length), (batch, length)) or inv_freq.numel() != dim // 2
+    ):
+        return None, None
+    if torch.is_grad_enabled() and (key.requires_grad or delta_positions.requires_grad or inv_freq.requires_grad):
+        return None, None
+
+    try:
+        from jetlm.kernels.rotary_pack import pack_rotary_bshd
+    except ModuleNotFoundError as exc:
+        if exc.name != "triton":
+            raise
+        return None, None
+
+    padded_length = _round_up(length, _DECODE_DISTANT_BUCKET)
+    if value is not None and (
+        value.shape != key.shape or value.device != key.device or value.dtype != dtype
+        or value.stride(-1) != 1 or value.is_neg()
+        or (torch.is_grad_enabled() and value.requires_grad)
+        or (length == padded_length and value.transpose(1, 2).is_contiguous())
+    ):
+        # Keep eager V handling for unsupported layouts and already packed values.
+        value = None
+
+    # Use the same FP32 angle and trigonometry as eager RoPE. Keep shared
+    # positions in one coefficient row for all samples.
+    angles = (delta_positions.float().unsqueeze(-1) * inv_freq.float().view(1, 1, -1)).contiguous()
+    cos = angles.cos().to(dtype)
+    sin = angles.sin().to(dtype)
+    del angles
+    return pack_rotary_bshd(key, cos, sin, padded_length, value=value)
+
+
 def fused_jetlong_prefill(
     query_base: torch.Tensor,
     query_group: torch.Tensor,
@@ -106,6 +170,69 @@ def _reference_jetlong_decode(query_base, query_group, key_near, value_near, key
     return (out_near * wn + out_dist * wd).to(query_base.dtype)
 
 
+def _use_reference_decode() -> bool:
+    return os.environ.get("JETLM_JETLONG_FUSED_DECODE", "kernel") == "ref"
+
+
+def try_direct_jetlong_decode(
+    query_base: torch.Tensor,
+    query_group: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    boundary: int,
+    inv_freq: torch.Tensor,
+    group_size: int,
+    has_any_pad: bool,
+    training: bool,
+) -> torch.Tensor | None:
+    """Use the direct SM90 decode kernel when the raw cache layout is supported."""
+    if (
+        training or has_any_pad or not query_base.is_cuda
+        or query_base.dtype not in (torch.bfloat16, torch.float16)
+        or query_base.ndim != 4 or query_base.shape[0] not in (1, 2)
+        or query_base.shape[1:] not in ((1, 16, 128), (1, 32, 128))
+        or query_group.shape != query_base.shape
+        or key.ndim != 4 or key.shape[:2] != (query_base.shape[0], 8) or key.shape[-1] != 128
+        or value.shape != key.shape
+        or not 32769 <= key.shape[2] <= 262144 or not 0 < boundary < key.shape[2]
+        or group_size < 1 or inv_freq.shape != (64,) or inv_freq.device != query_base.device
+        or _use_reference_decode() or torch.compiler.is_compiling()
+    ):
+        return None
+
+    tensors = (query_base, query_group, key, value)
+    if any(
+        t.device != query_base.device or t.dtype != query_base.dtype or t.is_neg() or t.data_ptr() % 16
+        for t in tensors
+    ):
+        return None
+    # A 16-byte-aligned base and strides permit vectorized BF16/FP16 loads.
+    first_stride = 0 if query_base.shape[0] == 2 else 1
+    if any(t.stride(-1) != 1 or any(s <= 0 or s % 8 for s in t.stride()[first_stride:3]) for t in (key, value)):
+        return None
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (*tensors, inv_freq)):
+        return None
+    if torch.cuda.get_device_capability(query_base.device) != (9, 0):
+        return None
+
+    try:
+        from jetlm.kernels.direct_decode_sm90 import correction_tables, direct_decode
+    except ModuleNotFoundError as exc:
+        if exc.name != "triton":
+            raise
+        return None
+
+    # With no left padding, distant K correction uses the same physical positions for both samples.
+    cos, sin = correction_tables(boundary, group_size, inv_freq, query_base.dtype)
+    split_tokens, block_n = (512, 32) if query_base.shape[2] == 16 else (1024, 64)
+    out, _ = direct_decode(
+        query_base.contiguous(), query_group.contiguous(), key, value, cos, sin,
+        boundary=boundary, split_tokens=split_tokens, block_n=block_n,
+    )
+    return out
+
+
 def fused_jetlong_decode(
     query_base: torch.Tensor,
     query_group: torch.Tensor,
@@ -118,20 +245,23 @@ def fused_jetlong_decode(
     group_size: int,
     has_any_pad: bool,
     training: bool,
+    distant_k_is_bucketed: bool = False,
+    distant_v_bucket: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if training:
         raise RuntimeError("JetLong backend 'fused' is inference-only")
     if has_any_pad:
         raise RuntimeError("JetLong backend 'fused' does not support left-padded decode batches")
-    if key_distant_group.shape[1] == 0:
+    distant_len = value_distant.shape[1] if distant_k_is_bucketed else key_distant_group.shape[1]
+    if distant_len == 0:
         raise RuntimeError("JetLong backend 'fused' requires a non-empty distant decode region")
 
     # Decode through the fused CuTe kernel. The pure-PyTorch near+distant LSE-merge
     # reference (cheap since q_len == 1) remains available via
     # JETLM_JETLONG_FUSED_DECODE=ref as a correctness oracle / fallback.
-    if os.environ.get("JETLM_JETLONG_FUSED_DECODE", "kernel") == "ref":
+    if _use_reference_decode():
         return _reference_jetlong_decode(
-            query_base, query_group, key_near, value_near, key_distant_group, value_distant
+            query_base, query_group, key_near, value_near, key_distant_group[:, :distant_len], value_distant
         )
 
     from jetlm.kernels.cute_decode_sm90 import fa4_cute_decode_sm90_jetlong_fused
@@ -139,12 +269,11 @@ def fused_jetlong_decode(
     batch, _, num_heads, _ = query_base.shape
     tile_n = 128
     near_len = key_near.shape[1]
-    distant_len = key_distant_group.shape[1]
     # Pad the distant K/V up to a bucket so the compile key is stable across decode steps;
     # the true length is passed via seqused_distant and the kernel masks the padding.
     distant_padded = _round_up(distant_len, _DECODE_DISTANT_BUCKET)
-    key_distant_b = _pad_seq(key_distant_group, distant_padded)
-    value_distant_b = _pad_seq(value_distant, distant_padded)
+    key_distant_b = key_distant_group if distant_k_is_bucketed else _pad_seq(key_distant_group, distant_padded)
+    value_distant_b = distant_v_bucket if distant_v_bucket is not None else _pad_seq(value_distant, distant_padded)
     num_splits = min(4, max(1, math.ceil((near_len + distant_len) / tile_n)))
     out, _ = fa4_cute_decode_sm90_jetlong_fused(
         query_base.contiguous(),

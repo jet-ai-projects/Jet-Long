@@ -29,8 +29,7 @@ fused = [
     "apache-tvm-ffi==0.1.11", "torch-c-dlpack-ext==0.1.5",
     "einops==0.8.2", "ninja==1.13.0",
     # NOTE: triton is supplied transitively by torch (2.9.1 → triton 3.5.1); do
-    # not pin it here or it conflicts with torch's pin (the FA4/CuTe kernels do
-    # not import triton directly).
+    # not pin it here or it conflicts with torch's pin. Decode packing uses it.
 ]
 
 
