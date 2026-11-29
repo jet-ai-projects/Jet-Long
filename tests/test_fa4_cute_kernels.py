@@ -677,3 +677,99 @@ def test_fa4_cute_prefill_rejects_unsupported_metadata():
             window_size_left=4,
             seqused_q=torch.full((batch,), seqlen, device="cuda", dtype=torch.int32),
         )
+
+
+@pytest.mark.parametrize(
+    ("dtype", "num_heads", "prompt_length", "window", "position_offset", "steps", "direct_calls", "packed_lengths"),
+    [
+        # Base attention, short extended, direct, then an explicit mask.
+        (torch.bfloat16, 16, 32766, 32767, 0, 4, [(32769, 30720, 2)], [30719, 30721]),
+        # Custom position IDs advance the split and rotary group ahead of the cache index.
+        (torch.float16, 32, 65534, 32768, 1, 2, [(65535, 63487, 2), (65536, 63488, 3)], []),
+    ],
+)
+@torch.inference_mode()
+def test_qwen3_jetlong_direct_decode_dispatch_and_parity(
+    monkeypatch, dtype, num_heads, prompt_length, window, position_offset, steps, direct_calls, packed_lengths
+):
+    _require_fa4_sm90()
+    from transformers import Qwen3Config
+    from transformers.cache_utils import DynamicCache
+
+    from jetlm.kernels import cute_jetlong_backend as backend
+    from jetlm.kernels import direct_decode_sm90 as direct
+    from jetlm.modeling.jetlong_fused.modeling_qwen3_jetlong_fused import Qwen3JetLongFusedForCausalLM
+
+    monkeypatch.delenv("JETLM_JETLONG_FUSED_DECODE", raising=False)
+    config = Qwen3Config(
+        hidden_size=256, intermediate_size=512, vocab_size=128, num_hidden_layers=1,
+        num_attention_heads=num_heads, num_key_value_heads=8, head_dim=128, attn_implementation="sdpa",
+    )
+    config.jetlong = {"w": window, "w_0": 2048}
+    torch.manual_seed(123)
+    model = Qwen3JetLongFusedForCausalLM(config).to(device="cuda", dtype=dtype).eval()
+    g = torch.Generator(device="cuda").manual_seed(2026)
+    shape = (1, 8, prompt_length, 128)
+    past_k = torch.randn(shape, generator=g, device="cuda", dtype=dtype)
+    past_v = torch.randn(shape, generator=g, device="cuda", dtype=dtype)
+    tokens = torch.arange(steps, device="cuda").view(1, -1)
+    packed, launches, table_args = [], [], []
+    cache = None
+    packed_decode = backend.fused_jetlong_decode
+    correction_tables = direct.correction_tables
+    direct_decode = direct.direct_decode
+
+    def track_packed(q_base, q_group, k_near, v_near, k_distant, v_distant, **kwargs):
+        assert kwargs["distant_k_is_bucketed"]
+        packed.append(v_distant.shape[1])
+        return packed_decode(q_base, q_group, k_near, v_near, k_distant, v_distant, **kwargs)
+
+    def track_tables(boundary, group_size, *args):
+        table_args.append((boundary, group_size))
+        return correction_tables(boundary, group_size, *args)
+
+    def track_direct(q_base, q_group, key, value, *args, **kwargs):
+        assert key is cache.layers[0].keys and value is cache.layers[0].values
+        launches.append((key.shape[2], kwargs["boundary"], kwargs["split_tokens"], kwargs["block_n"]))
+        return direct_decode(q_base, q_group, key, value, *args, **kwargs)
+
+    def forward_steps():
+        nonlocal cache
+        cache = DynamicCache(config=model.config)
+        cache.update(past_k, past_v, 0)
+        logits = []
+        for step in range(steps):
+            pos = prompt_length + step
+            inputs = {}
+            if position_offset:
+                inputs["position_ids"] = torch.tensor([[pos + position_offset]], device="cuda")
+            if num_heads == 16 and step == steps - 1:
+                inputs["attention_mask"] = torch.ones(1, pos + 1, device="cuda", dtype=torch.long)
+                inputs["attention_mask"][0, 0] = 0
+            keys, values = cache.layers[0].keys, cache.layers[0].values
+            out = model(
+                input_ids=tokens[:, step : step + 1], past_key_values=cache, use_cache=True,
+                logits_to_keep=1, **inputs,
+            )
+            assert out.past_key_values is cache and cache.get_seq_length() == pos + 1
+            assert torch.equal(cache.layers[0].keys[:, :, :pos], keys)
+            assert torch.equal(cache.layers[0].values[:, :, :pos], values)
+            logits.append(out.logits)
+        return logits, cache.layers[0].keys, cache.layers[0].values
+
+    monkeypatch.setattr(backend, "fused_jetlong_decode", track_packed)
+    monkeypatch.setattr(direct, "correction_tables", track_tables)
+    monkeypatch.setattr(direct, "direct_decode", track_direct)
+    actual_logits, actual_k, actual_v = forward_steps()
+    geometry = (512, 32) if num_heads == 16 else (1024, 64)
+    assert launches == [(length, boundary, *geometry) for length, boundary, _ in direct_calls]
+    assert table_args == [(boundary, group_size) for _, boundary, group_size in direct_calls]
+    assert packed == packed_lengths
+
+    monkeypatch.setattr(backend, "try_direct_jetlong_decode", lambda *args, **kwargs: None)
+    packed_logits, packed_k, packed_v = forward_steps()
+    assert torch.equal(actual_k, packed_k) and torch.equal(actual_v, packed_v)
+    direct_lengths = {length for length, _, _ in direct_calls}
+    for step, (actual, expected) in enumerate(zip(actual_logits, packed_logits, strict=True)):
+        atol = 0.07 if prompt_length + step + 1 in direct_lengths else 0.0
+        torch.testing.assert_close(actual, expected, atol=atol, rtol=0)

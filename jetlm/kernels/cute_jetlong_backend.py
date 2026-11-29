@@ -174,6 +174,63 @@ def _use_reference_decode() -> bool:
     return os.environ.get("JETLM_JETLONG_FUSED_DECODE", "kernel") == "ref"
 
 
+def try_direct_jetlong_decode(
+    query_base: torch.Tensor,
+    query_group: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    boundary: int,
+    inv_freq: torch.Tensor,
+    group_size: int,
+    has_any_pad: bool,
+    training: bool,
+) -> torch.Tensor | None:
+    """Use the direct SM90 decode kernel when the raw cache layout is supported."""
+    if (
+        training or has_any_pad or not query_base.is_cuda
+        or query_base.dtype not in (torch.bfloat16, torch.float16)
+        or query_base.shape not in ((1, 1, 16, 128), (1, 1, 32, 128))
+        or query_group.shape != query_base.shape
+        or key.ndim != 4 or key.shape[:2] != (1, 8) or key.shape[-1] != 128
+        or value.shape != key.shape
+        or not 32769 <= key.shape[2] <= 262144 or not 0 < boundary < key.shape[2]
+        or group_size < 1 or inv_freq.shape != (64,) or inv_freq.device != query_base.device
+        or _use_reference_decode() or torch.compiler.is_compiling()
+    ):
+        return None
+
+    tensors = (query_base, query_group, key, value)
+    if any(
+        t.device != query_base.device or t.dtype != query_base.dtype or t.is_neg() or t.data_ptr() % 16
+        for t in tensors
+    ):
+        return None
+    # A 16-byte-aligned base and row strides permit vectorized BF16/FP16 loads.
+    if any(t.stride(-1) != 1 or any(s <= 0 or s % 8 for s in t.stride()[1:3]) for t in (key, value)):
+        return None
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (*tensors, inv_freq)):
+        return None
+    if torch.cuda.get_device_capability(query_base.device) != (9, 0):
+        return None
+
+    try:
+        from jetlm.kernels.direct_decode_sm90 import correction_tables, direct_decode
+    except ModuleNotFoundError as exc:
+        if exc.name != "triton":
+            raise
+        return None
+
+    # B1 fallback reconstructs the distant positions from the logical cache slots.
+    cos, sin = correction_tables(boundary, group_size, inv_freq, query_base.dtype)
+    split_tokens, block_n = (512, 32) if query_base.shape[2] == 16 else (1024, 64)
+    out, _ = direct_decode(
+        query_base.contiguous(), query_group.contiguous(), key, value, cos, sin,
+        boundary=boundary, split_tokens=split_tokens, block_n=block_n,
+    )
+    return out
+
+
 def fused_jetlong_decode(
     query_base: torch.Tensor,
     query_group: torch.Tensor,

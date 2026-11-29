@@ -21,11 +21,10 @@
 # which caps every evaluated phase at <= w (the pretrained window) and removes OOD
 # phase drift on the high-frequency channels; the local window keeps exact base RoPE.
 #
-# This variant computes the local and distant attention with FlashAttention-4 /
-# CuTe SM90 kernels (jetlm/kernels):
+# This variant computes local and distant attention with Hopper kernels:
 #   prefill — native local and causal calls, or a packed sparse call for custom
 #             geometry, with an LSE merge of the two regions.
-#   decode  — one streaming-softmax kernel over the nearby and distant regions.
+#   decode  — streaming softmax over both regions, using the raw cache when supported.
 # Requires the flash_attn.cute runtime; inference-only.
 
 import math
@@ -353,10 +352,6 @@ class Qwen3JetLongFusedAttention(nn.Module):
             pad_counts_kv = torch.zeros(B, device=device, dtype=torch.long)
             has_any_pad = False
 
-        # JetLong-Fused: the extended (L > w) prefill/decode are computed by the
-        # fused CuTe SM90 kernels (jetlm.kernels) — no FlashAttention-2 is used or
-        # imported here, so this method runs in the FA4/CuTe-only environment.
-
         if seq_len > 1:
             # ---- PATH 2: Prefill (fused single-call, uniform scale) ----
 
@@ -422,7 +417,18 @@ class Qwen3JetLongFusedAttention(nn.Module):
                 f"(decode context must exceed w_0={w_0}); use the 'jetlong' method "
                 f"for short contexts."
             )
-        else:
+
+        attn_output = None
+        if attention_mask is None and type(past_key_values) is DynamicCache and total_kv_len == max_q_pos + 1:
+            from jetlm.kernels.cute_jetlong_backend import try_direct_jetlong_decode
+
+            attn_output = try_direct_jetlong_decode(
+                q_base_fa, q_group_fa, key_base, value_states,
+                boundary=boundary, inv_freq=inv_freq, group_size=G,
+                has_any_pad=has_any_pad, training=self.training,
+            )
+
+        if attn_output is None:
             k_nearby_base = key_base[:, :, boundary:, :]
             v_nearby_base = value_states[:, :, boundary:, :]
             k_distant_base = key_base[:, :, :boundary, :]
