@@ -345,6 +345,88 @@ def test_qwen3_jetlong_decode_pack_matches_eager_cache_path(monkeypatch, prompt_
         torch.testing.assert_close(actual, eager, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    ("batch", "position_offsets"),
+    [(1, None), (1, (2,)), (2, None), (2, (2, 0))],
+    ids=["b1-shared", "b1-offset", "b2-shared", "b2-per-sample"],
+)
+@torch.inference_mode()
+def test_qwen3_jetlong_decode_shares_logical_position(monkeypatch, batch, position_offsets):
+    from transformers import Qwen3Config
+
+    from jetlm.kernels import cute_jetlong_backend as backend
+    from jetlm.modeling.jetlong_fused.modeling_qwen3_jetlong_fused import (
+        Qwen3JetLongFusedAttention,
+        Qwen3JetLongFusedForCausalLM,
+    )
+
+    config = Qwen3Config(
+        vocab_size=32, hidden_size=32, intermediate_size=64,
+        num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1, head_dim=16,
+    )
+    window, near_window = 8, 3
+    config.jetlong = {"w": window, "w_0": near_window}
+    model = Qwen3JetLongFusedForCausalLM(config).eval()
+    prompt_length = window - 1
+    tokens = torch.arange(batch * (2 * window + 1)).reshape(batch, -1) % config.vocab_size
+
+    monkeypatch.setenv("JETLM_JETLONG_FUSED_DECODE", "ref")
+    attention_forward = Qwen3JetLongFusedAttention.forward
+    decode = backend.fused_jetlong_decode
+
+    def forward_steps(*, use_legacy_tuple):
+        expected_max = None
+        splits = []
+
+        def check_attention(attn, *args, **kwargs):
+            assert kwargs["max_q_pos_batch"] == expected_max
+            if use_legacy_tuple:
+                kwargs.pop("max_q_pos_batch")
+            return attention_forward(attn, *args, **kwargs)
+
+        def record_decode(q_base, q_group, k_near, v_near, k_distant, v_distant, **kwargs):
+            splits.append((k_near.shape[1], v_distant.shape[1], kwargs["group_size"]))
+            return decode(q_base, q_group, k_near, v_near, k_distant, v_distant, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Qwen3JetLongFusedAttention, "forward", check_attention)
+            patch.setattr(backend, "fused_jetlong_decode", record_decode)
+            out = model(input_ids=tokens[:, :prompt_length], use_cache=True, logits_to_keep=1)
+            cache = out.past_key_values
+            logits = [out.logits]
+
+            for pos in range(prompt_length, tokens.shape[1]):
+                position_ids = None if position_offsets is None else torch.tensor(position_offsets)[:, None] + pos
+                logical_max = pos if position_offsets is None else pos + max(position_offsets)
+                expected_max = logical_max if logical_max >= window else None
+                previous_cache = [(layer.keys, layer.values) for layer in cache.layers]
+                splits.clear()
+
+                out = model(
+                    input_ids=tokens[:, pos : pos + 1], position_ids=position_ids,
+                    past_key_values=cache, use_cache=True, logits_to_keep=1,
+                )
+                cache = out.past_key_values
+                logits.append(out.logits)
+
+                if expected_max is None:
+                    assert splits == []
+                else:
+                    distant = logical_max - near_window
+                    group = logical_max // window + 1
+                    assert splits == [(pos + 1 - distant, distant, group)] * config.num_hidden_layers
+                for layer, (keys, values) in zip(cache.layers, previous_cache, strict=True):
+                    assert layer.keys.shape[2] == layer.values.shape[2] == pos + 1
+                    assert torch.equal(layer.keys[:, :, :pos], keys)
+                    assert torch.equal(layer.values[:, :, :pos], values)
+
+        return logits, [(layer.keys, layer.values) for layer in cache.layers]
+
+    torch.testing.assert_close(
+        forward_steps(use_legacy_tuple=False), forward_steps(use_legacy_tuple=True), rtol=0, atol=0,
+    )
+
+
 @torch.inference_mode()
 def test_qwen3_jetlong_generate_matches_key_only_pack(monkeypatch):
     _require_fa4_sm90()

@@ -281,6 +281,9 @@ class Qwen3JetLongFusedAttention(nn.Module):
         attention_mask: torch.Tensor | None,
         past_key_values: Cache | None = None,
         cache_position: torch.LongTensor | None = None,
+        *,
+        max_q_pos_batch: int | None = None,
+        cache_position_end: int | None = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         input_shape = hidden_states.shape[:-1]
@@ -337,7 +340,6 @@ class Qwen3JetLongFusedAttention(nn.Module):
                 key_base, value_states, self.layer_idx, cache_kwargs
             )
 
-        max_q_pos = cache_position[-1].item() if cache_position is not None else 0
         seq_len = query_base.shape[2]
         total_kv_len = key_base.shape[2]
 
@@ -396,7 +398,8 @@ class Qwen3JetLongFusedAttention(nn.Module):
         # samples left-padded during prefill; the fused kernel masks those on the
         # distant branch, and the nearby region already sits past the pad region.
 
-        max_q_pos_batch = int(position_ids.max().item())
+        if max_q_pos_batch is None:
+            max_q_pos_batch = int(position_ids.max().item())
         boundary = max(max_q_pos_batch - w_0, 0)
 
         # Grouped query per sample
@@ -419,14 +422,17 @@ class Qwen3JetLongFusedAttention(nn.Module):
             )
 
         attn_output = None
-        if attention_mask is None and type(past_key_values) is DynamicCache and total_kv_len == max_q_pos + 1:
-            from jetlm.kernels.cute_jetlong_backend import try_direct_jetlong_decode
+        if attention_mask is None and type(past_key_values) is DynamicCache:
+            if cache_position_end is None and cache_position is not None:
+                cache_position_end = int(cache_position[-1].item())
+            if cache_position_end is not None and total_kv_len == cache_position_end + 1:
+                from jetlm.kernels.cute_jetlong_backend import try_direct_jetlong_decode
 
-            attn_output = try_direct_jetlong_decode(
-                q_base_fa, q_group_fa, key_base, value_states,
-                boundary=boundary, inv_freq=inv_freq, group_size=G,
-                has_any_pad=has_any_pad, training=self.training,
-            )
+                attn_output = try_direct_jetlong_decode(
+                    q_base_fa, q_group_fa, key_base, value_states,
+                    boundary=boundary, inv_freq=inv_freq, group_size=G,
+                    has_any_pad=has_any_pad, training=self.training,
+                )
 
         if attn_output is None:
             k_nearby_base = key_base[:, :, boundary:, :]
@@ -525,11 +531,14 @@ class Qwen3JetLongFusedModel(Qwen3PreTrainedModel):
         if use_cache and past_key_values is None:
             past_key_values = DynamicCache(config=self.config)
 
+        cache_position_end = None
         if cache_position is None:
             past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
             cache_position = torch.arange(
                 past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device
             )
+            if type(past_key_values) is DynamicCache:
+                cache_position_end = past_seen_tokens + inputs_embeds.shape[1] - 1
 
         if position_ids is None:
             position_ids = cache_position.unsqueeze(0)
@@ -551,6 +560,13 @@ class Qwen3JetLongFusedModel(Qwen3PreTrainedModel):
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        max_q_pos_batch = None
+        if hidden_states.shape[1] == 1 and len(position_embeddings) == 5:
+            # Share the logical position used by the decode split across layers.
+            max_q_pos_batch = int(position_embeddings[4].max().item())
+            # The raw-cache guard uses the physical index, which can differ from position_ids.
+            if cache_position_end is None and type(past_key_values) is DynamicCache:
+                cache_position_end = int(cache_position[-1].item())
 
         for decoder_layer in self.layers[: self.config.num_hidden_layers]:
             hidden_states = decoder_layer(
@@ -561,6 +577,8 @@ class Qwen3JetLongFusedModel(Qwen3PreTrainedModel):
                 past_key_values=past_key_values,
                 use_cache=use_cache,
                 cache_position=cache_position,
+                max_q_pos_batch=max_q_pos_batch,
+                cache_position_end=cache_position_end,
                 **kwargs,
             )
 
