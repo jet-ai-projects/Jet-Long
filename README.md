@@ -308,6 +308,24 @@ name plus class name — not a Python import path. HF expects the file
 *adjacent to* `config.json` at load time, which is exactly what the modeling
 symlink provides.
 
+### Select the optimized variant automatically
+
+After running `scripts/model/setup_model_variants.sh`, pass the base checkpoint
+directory to `load_jetlong`.
+
+```python
+from jetlm.modeling import load_jetlong
+
+model, tokenizer = load_jetlong("model_cache/Qwen3-1.7B-Base")
+```
+
+The loader uses the current CUDA device and loads the sibling variant in BF16.
+It selects `jetlong_fused` with SDPA on Hopper (SM90) and `jetlong` with FA2
+on Blackwell (SM100). On Blackwell, the `blackwell-fa4` extra enables native
+FA4 prefill. Use the separate environment for each architecture described in
+the installation section. Set `CUDA_VISIBLE_DEVICES` or call
+`torch.cuda.set_device()` before loading to select a GPU.
+
 ### What a materialized variant looks like
 
 After `bash scripts/model/setup_model_variants.sh`, a variant like
