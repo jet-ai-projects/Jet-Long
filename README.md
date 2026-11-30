@@ -90,6 +90,28 @@ falling back to a stale pre-built wheel.
 > build has a small-q NaN regression that silently corrupts decode. See
 > [`requirements.txt`](requirements.txt) for the pin.
 
+On Blackwell SM100, the `jetlong` method uses two attention passes and a
+fused LSE merge for unpadded BF16 or FP16 prefill with head dimension 128
+beyond the JetLong context window.
+BF16 single-token decode with a dense dynamic cache shares distant RoPE
+coefficients across layers. Split-K attention applies the rotation inside
+its key tiles for batch sizes 1 and 2 with 16 or 32 query heads, 8 KV heads,
+and head dimension 128.
+Dense batch-two decode adopts a bounded KV buffer on the first extended
+step with at least 128K cached tokens. Subsequent tokens append in place.
+Set `JETLM_JETLONG_BLACKWELL=0` to select the original FA2 implementation.
+
+For native FlashAttention-4 prefill on SM100, install the optional packages in
+this standard CUDA 13 environment after installing flash-attn 2.8.3.
+
+```bash
+pip install -e ".[blackwell-fa4]"
+```
+
+With these packages installed, the same `jetlong` model automatically uses
+native FA4 for both prefill attention passes. The standard environment also
+supports FA2 prefill when the optional packages are absent.
+
 ### Fused CuTe kernel environment (optional — SM90/H100 only)
 
 The `jetlong_fused` method runs JetLong through a fused FlashAttention-4 / CuTe
@@ -285,6 +307,24 @@ The string `"modeling_qwen3_jetlong.Qwen3JetLongForCausalLM"` is a bare file
 name plus class name — not a Python import path. HF expects the file
 *adjacent to* `config.json` at load time, which is exactly what the modeling
 symlink provides.
+
+### Select the optimized variant automatically
+
+After running `scripts/model/setup_model_variants.sh`, pass the base checkpoint
+directory to `load_jetlong`.
+
+```python
+from jetlm.modeling import load_jetlong
+
+model, tokenizer = load_jetlong("model_cache/Qwen3-1.7B-Base")
+```
+
+The loader uses the current CUDA device and loads the sibling variant in BF16.
+It selects `jetlong_fused` with SDPA on Hopper (SM90) and `jetlong` with FA2
+on Blackwell (SM100). On Blackwell, the `blackwell-fa4` extra enables native
+FA4 prefill. Use the separate environment for each architecture described in
+the installation section. Set `CUDA_VISIBLE_DEVICES` or call
+`torch.cuda.set_device()` before loading to select a GPU.
 
 ### What a materialized variant looks like
 

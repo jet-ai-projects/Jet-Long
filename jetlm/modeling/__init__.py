@@ -14,4 +14,5 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from .wrapper import * 
+from .loader import load_jetlong
+from .wrapper import *
