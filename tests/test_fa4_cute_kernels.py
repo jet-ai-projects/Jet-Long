@@ -16,6 +16,8 @@
 
 import math
 from importlib.util import find_spec
+from inspect import unwrap
+from pathlib import Path
 
 import pytest
 import torch
@@ -163,13 +165,12 @@ def test_decode_distant_kv_pack_copies_sliced_values(monkeypatch, dtype, length,
 
 
 def _tiny_jetlong_model():
-    # The jetlong_fused variant always runs the fused CuTe kernel (no backend knob).
-    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers import Qwen3Config
 
-    # Use the materialized model_cache variant (config.json + the modeling file are
-    # symlinked adjacent there, which trust_remote_code needs). Run
-    # `bash scripts/model/setup_model_variants.sh` first.
-    config = AutoConfig.from_pretrained("model_cache/Qwen3-1.7B-Base-jetlong_fused", trust_remote_code=True)
+    from jetlm.modeling.jetlong_fused import Qwen3JetLongFusedForCausalLM
+
+    config_dir = Path(__file__).resolve().parents[1] / "model_configs" / "Qwen3-1.7B-Base-jetlong_fused"
+    config = Qwen3Config.from_pretrained(config_dir, local_files_only=True)
     config.num_hidden_layers = 1
     config.vocab_size = 128
     if hasattr(config, "max_window_layers"):
@@ -179,8 +180,14 @@ def _tiny_jetlong_model():
     config.jetlong["w_0"] = 32
 
     torch.manual_seed(123)
-    model = AutoModelForCausalLM.from_config(config, trust_remote_code=True)
+    model = Qwen3JetLongFusedForCausalLM(config)
     return model.cuda().to(dtype=torch.bfloat16).eval()
+
+
+def _select_legacy_cute_path(monkeypatch, model):
+    """Isolate tests that assert the legacy CuTe packing and launch geometry."""
+    namespace = unwrap(model.model.forward).__globals__
+    monkeypatch.setitem(namespace, "prepare_qwen3_jetlong_context", lambda *args: (None, None))
 
 
 def _jetlong_layer_states(model, seq_len: int):
@@ -307,6 +314,7 @@ def test_qwen3_jetlong_decode_pack_matches_eager_cache_path(monkeypatch, prompt_
 
     monkeypatch.delenv("JETLM_JETLONG_FUSED_DECODE", raising=False)
     model = _tiny_jetlong_model()
+    _select_legacy_cute_path(monkeypatch, model)
     tokens = torch.arange(2 * (prompt_length + 3), device="cuda").reshape(2, -1) % model.config.vocab_size
     pack = backend.prepare_decode_distant_kv
     packed_lengths = []
@@ -434,6 +442,7 @@ def test_qwen3_jetlong_generate_matches_key_only_pack(monkeypatch):
 
     monkeypatch.delenv("JETLM_JETLONG_FUSED_DECODE", raising=False)
     model = _tiny_jetlong_model()
+    _select_legacy_cute_path(monkeypatch, model)
     w, near = model.config.jetlong["w"], model.config.jetlong["w_0"]
     tokens = torch.arange(2 * (w - 1), device="cuda").reshape(2, -1) % model.config.vocab_size
     options = dict(
@@ -794,6 +803,7 @@ def test_qwen3_jetlong_direct_decode_dispatch_and_parity(
     config.jetlong = {"w": window, "w_0": 2048}
     torch.manual_seed(123)
     model = Qwen3JetLongFusedForCausalLM(config).to(device="cuda", dtype=dtype).eval()
+    _select_legacy_cute_path(monkeypatch, model)
     g = torch.Generator(device="cuda").manual_seed(2026)
     batch = len(position_offsets)
     shape = (batch, 8, prompt_length, 128)

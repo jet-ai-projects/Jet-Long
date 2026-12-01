@@ -5,6 +5,9 @@ projects used by Jet-Long. The Jet-Long repository distributes source code only;
 third-party Python packages are installed separately by users through their
 package managers.
 
+The shared Jet-Long attention kernels were adapted from the Transformers
+integration and retain the original Apache 2.0 copyright and license headers.
+
 ## Direct Runtime Dependencies
 
 | Dependency | Source | SPDX license identifier |
