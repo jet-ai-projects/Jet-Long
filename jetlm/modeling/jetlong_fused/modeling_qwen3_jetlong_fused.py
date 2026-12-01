@@ -21,13 +21,11 @@
 # which caps every evaluated phase at <= w (the pretrained window) and removes OOD
 # phase drift on the high-frequency channels; the local window keeps exact base RoPE.
 #
-# This variant computes local and distant attention with Hopper kernels:
-#   prefill — native local and causal calls, or a packed sparse call for custom
-#             geometry, with an LSE merge of the two regions.
-#   decode  — streaming softmax over both regions, using the raw cache when supported.
-# Requires the flash_attn.cute runtime; inference-only.
+# Extended attention uses the shared Jet-Long kernels. Dense Hopper decode
+# can use the direct CuTe specialization, which requires flash_attn.cute.
 
 import math
+import os
 from collections.abc import Callable
 from typing import Optional
 
@@ -53,6 +51,14 @@ from transformers.models.qwen3.modeling_qwen3 import (
     Qwen3PreTrainedModel,
     Qwen3RMSNorm,
     eager_attention_forward,
+)
+
+from jetlm.kernels.jetlong_attention import qwen3_jetlong_attention
+from jetlm.kernels.jetlong_context import (
+    commit_jetlong_context,
+    jetlong_cache_length,
+    prepare_qwen3_jetlong_context,
+    use_legacy_qwen3_prefill,
 )
 
 
@@ -284,6 +290,8 @@ class Qwen3JetLongFusedAttention(nn.Module):
         *,
         max_q_pos_batch: int | None = None,
         cache_position_end: int | None = None,
+        jetlong_context=None,
+        legacy_decode: bool = False,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         input_shape = hidden_states.shape[:-1]
@@ -295,11 +303,11 @@ class Qwen3JetLongFusedAttention(nn.Module):
         value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
         # --- Dispatch on position_embeddings tuple length ---
-        is_extended = len(position_embeddings) >= 4
+        is_extended = len(position_embeddings) >= 4 and self.layer_type == "full_attention"
 
         if not is_extended:
             # ---- PATH 1: Pure base attention (L_curr <= w or jetlong disabled) ----
-            cos, sin = position_embeddings
+            cos, sin = position_embeddings[:2]
             query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
             if past_key_values is not None:
@@ -343,11 +351,16 @@ class Qwen3JetLongFusedAttention(nn.Module):
         seq_len = query_base.shape[2]
         total_kv_len = key_base.shape[2]
 
+        if jetlong_context is not None and not legacy_decode:
+            return qwen3_jetlong_attention(
+                self, query_base, key_base, value_states, attention_mask, jetlong_context, **kwargs
+            )
+
         # O(1) pad detection: position_ids[b, -1] is sample b's last real position.
         # For fresh prefill: pad_b = (total_kv_len - 1) - last_real_pos = # of left-pads.
         # For chunked prefill & decode: the same identity holds because each chunk's
         # last position_ids element is the most recent real position in cache.
-        if position_ids is not None and B > 1:
+        if jetlong_context is None and position_ids is not None and B > 1:
             pad_counts_kv = (total_kv_len - 1 - position_ids[:, -1]).clamp(min=0).long()
             has_any_pad = bool((pad_counts_kv > 0).any().item())
         else:
@@ -433,6 +446,11 @@ class Qwen3JetLongFusedAttention(nn.Module):
                     boundary=boundary, inv_freq=inv_freq, group_size=G,
                     has_any_pad=has_any_pad, training=self.training,
                 )
+
+        if attn_output is None and jetlong_context is not None:
+            return qwen3_jetlong_attention(
+                self, query_base, key_base, value_states, attention_mask, jetlong_context, **kwargs
+            )
 
         if attn_output is None:
             k_nearby_base = key_base[:, :, boundary:, :]
@@ -533,7 +551,7 @@ class Qwen3JetLongFusedModel(Qwen3PreTrainedModel):
 
         cache_position_end = None
         if cache_position is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+            past_seen_tokens = jetlong_cache_length(past_key_values)
             cache_position = torch.arange(
                 past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device
             )
@@ -542,6 +560,18 @@ class Qwen3JetLongFusedModel(Qwen3PreTrainedModel):
 
         if position_ids is None:
             position_ids = cache_position.unsqueeze(0)
+
+        hidden_states = inputs_embeds
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        jetlong_context, history = None, None
+        if hidden_states.shape[1] != 1 or os.environ.get("JETLM_JETLONG_FUSED_DECODE") != "ref":
+            jetlong_context, history = prepare_qwen3_jetlong_context(
+                self.rotary_emb, position_embeddings, position_ids, attention_mask, past_key_values,
+                hidden_states.shape[0], cache_position,
+            )
+        generic_attention = jetlong_context is not None and not use_legacy_qwen3_prefill(
+            self, jetlong_context, hidden_states, past_key_values, cache_position, 9, kwargs.get("output_attentions")
+        )
 
         if not isinstance(causal_mask_mapping := attention_mask, dict):
             mask_kwargs = {
@@ -553,15 +583,41 @@ class Qwen3JetLongFusedModel(Qwen3PreTrainedModel):
                 "position_ids": position_ids,
             }
             causal_mask_mapping = {
-                "full_attention": create_causal_mask(**mask_kwargs),
+                "full_attention": None if generic_attention else create_causal_mask(**mask_kwargs),
             }
             if self.has_sliding_layers:
                 causal_mask_mapping["sliding_attention"] = create_sliding_window_causal_mask(**mask_kwargs)
 
-        hidden_states = inputs_embeds
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        if generic_attention:
+            kwargs["jetlong_context"] = jetlong_context
+
+        legacy_decode = (
+            jetlong_context is not None
+            and hidden_states.is_cuda
+            and torch.cuda.get_device_capability(hidden_states.device) == (9, 0)
+            and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and hidden_states.shape[0] in (1, 2)
+            and hidden_states.shape[1] == 1
+            and self.config.num_attention_heads in (16, 32)
+            and self.config.num_key_value_heads == 8
+            and self.config.head_dim == 128
+            and type(past_key_values) is DynamicCache
+            and jetlong_context.is_unpadded
+            and jetlong_context.mask_override is None
+            and not jetlong_context.key_rotary_spans
+            and 32_769 <= jetlong_context.k_positions.shape[-1] <= 262_144
+            and causal_mask_mapping["full_attention"] is None
+            and not kwargs.get("output_attentions")
+            and not self.config.output_attentions
+            and not self.training
+            and not torch.is_grad_enabled()
+            and torch.equal(jetlong_context.k_positions, jetlong_context.k_ordinals)
+        )
         max_q_pos_batch = None
-        if hidden_states.shape[1] == 1 and len(position_embeddings) == 5:
+        if legacy_decode:
+            max_q_pos_batch = jetlong_context.k_positions.shape[-1] - 1
+            cache_position_end = max_q_pos_batch
+        elif jetlong_context is None and hidden_states.shape[1] == 1 and len(position_embeddings) == 5:
             # Share the logical position used by the decode split across layers.
             max_q_pos_batch = int(position_embeddings[4].max().item())
             # The raw-cache guard uses the physical index, which can differ from position_ids.
@@ -579,10 +635,12 @@ class Qwen3JetLongFusedModel(Qwen3PreTrainedModel):
                 cache_position=cache_position,
                 max_q_pos_batch=max_q_pos_batch,
                 cache_position_end=cache_position_end,
+                legacy_decode=legacy_decode,
                 **kwargs,
             )
 
         hidden_states = self.norm(hidden_states)
+        commit_jetlong_context(past_key_values, history)
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
             past_key_values=past_key_values if use_cache else None,

@@ -7,13 +7,9 @@
 #     conda activate jtl-fused
 #     bash scripts/eval/ruler/qwen1d7B_base_jetlong_fused.sh
 #
-# The model is loaded with attn_implementation="sdpa" automatically (load_model.py
-# detects the fused architecture). The fused kernel runs once the context passes the
-# 32K window and rejects left-padded batches. Generation crosses that window during
-# decode starting at length 32768, so eval_batch_size=8 makes every length >= 32768
-# (32768, 65536, 131072) run at batch 1 (auto_batch_size = bs*4096//length); shorter
-# lengths stay batched on the SDPA path. --prefill_chunk_size 16384 keeps the 131072
-# prefill within a single H100's memory.
+# The loader selects attn_implementation="sdpa" for the fused Hopper model.
+# eval_batch_size=8 evaluates contexts of 32768 tokens and above at batch size one.
+# prefill_chunk_size=16384 keeps the 131072-token prefill within one H100.
 
 set -e
 

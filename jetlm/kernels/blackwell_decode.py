@@ -115,15 +115,17 @@ def try_rotate_distant_keys(
     if (
         coefficients is None
         or keys.ndim != 4
-        or keys.shape[0] not in (1, 2)
+        or not 0 < keys.shape[0] * _KV_HEADS <= 65_535
         or keys.shape[1] != _KV_HEADS
         or keys.shape[2] != coefficients.cos.shape[0]
         or keys.shape[2] == 0
         or keys.shape[3] != 2 * _HALF_WIDTH
         or keys.dtype != torch.bfloat16
+        or keys.device.type != "cuda"
         or keys.device != coefficients.cos.device
         or keys.layout != torch.strided
         or keys.requires_grad
+        or keys.is_neg()
         or keys.stride(-1) != 1
         or keys.storage_offset() % _STRIDE_UNIT != 0
     ):

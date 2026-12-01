@@ -90,13 +90,14 @@ falling back to a stale pre-built wheel.
 > build has a small-q NaN regression that silently corrupts decode. See
 > [`requirements.txt`](requirements.txt) for the pin.
 
-On Blackwell SM100, the `jetlong` method uses two attention passes and a
-fused LSE merge for unpadded BF16 or FP16 prefill with head dimension 128
-beyond the JetLong context window.
-BF16 single-token decode with a dense dynamic cache shares distant RoPE
-coefficients across layers. Split-K attention applies the rotation inside
-its key tiles for batch sizes 1 and 2 with 16 or 32 query heads, 8 KV heads,
-and head dimension 128.
+Beyond the Jet-Long context window, `jetlong` uses shared kernels for BF16
+and FP16 prefill, cached query blocks, and single-token decode. The kernels
+support grouped-query attention and padded batches. Dense BF16 single-token
+decode also retains its SM100 specialization for batch sizes 1 and 2 with
+16 or 32 query heads, 8 KV heads, and head dimension 128.
+Canonical batch-one prefill for these Qwen3 dimensions keeps the established
+FlashAttention rounding behavior. Canonical BF16 fresh prefill also uses this
+path on SM100 at larger batch sizes.
 Dense batch-two decode adopts a bounded KV buffer on the first extended
 step with at least 128K cached tokens. Subsequent tokens append in place.
 Set `JETLM_JETLONG_BLACKWELL=0` to select the original FA2 implementation.
@@ -114,8 +115,9 @@ supports FA2 prefill when the optional packages are absent.
 
 ### Fused CuTe kernel environment (optional — SM90/H100 only)
 
-The `jetlong_fused` method runs JetLong through a fused FlashAttention-4 / CuTe
-SM90 kernel ([`jetlm/kernels/`](jetlm/kernels)) instead of the FA2 A+B−C merge.
+The `jetlong_fused` method uses the shared Jet-Long attention kernels and
+retains its canonical batch-one prefill and dense single-token CuTe
+specializations on Hopper.
 It needs a **separate conda env** with the CuTe-DSL runtime plus `flash_attn_4`
 (which provides `flash_attn.cute`), on the same torch 2.9.1+cu130:
 
@@ -133,9 +135,8 @@ pip install flash_attn_4==4.0.0b10
 > `flash_attn.cute` but **not** the FA2 forward kernels, so every other method —
 > including the non-fused `jetlong`, `yarn`, `dntk`, `selfext`, `dca`,
 > `jetlong_freq` — will **not** run here; they require the default `flash-attn`
-> 2.8.3 environment above. Hard requirements: NVIDIA **SM90/H100** + **CUDA 13**.
-> `jetlong_fused` is **long-context-only** (decode context must exceed `w_0`);
-> use plain `jetlong` for short contexts.
+> 2.8.3 environment above. The automatic loader uses this environment on
+> NVIDIA **SM90/H100** with **CUDA 13**. Short contexts use native attention.
 
 Validate the kernel against reference attention with `pytest
 tests/test_fa4_cute_kernels.py` and `python
@@ -226,14 +227,11 @@ conda activate jtl-fused
 bash scripts/eval/ruler/qwen1d7B_base_jetlong_fused.sh
 ```
 
-This mirrors Step 3 with three fused-specific settings: it loads with
-`attn_implementation="sdpa"` (auto-detected from the architecture; the CuTe kernel
-takes over once the context passes the 32K window), runs at `--eval_batch_size 8`
-so the lengths that exercise the kernel (≥32K, where it rejects left-padded
-batches) fall to batch 1, and sets `--prefill_chunk_size 16384` to keep the
-131072 prefill within one H100. RULER scores match the non-fused `jetlong`
-method — identical at ≤32K (both reduce to plain causal attention there) and
-lossless at the 64K/128K lengths the kernel handles.
+The loader selects `attn_implementation="sdpa"` for the fused Hopper model.
+The launcher uses `--eval_batch_size 8` to evaluate contexts of 32K and above
+one sequence at a time. `--prefill_chunk_size 16384` keeps the 128K prefill
+within one H100. The shared attention path also supports left-padded batches.
+Eligible dense workloads use the Hopper CuTe specializations.
 
 ## 4. Shipped methods
 
@@ -243,14 +241,14 @@ lossless at the 64K/128K lengths the kernel handles.
 | `dntk` | Dynamic NTK via stock HF `rope_scaling` | `factor=4`, dynamic |
 | `selfext` | SelfExtend bi-level attention (Jin et al., ICML 2024) | `window_size=1024`, `group_size=8` |
 | `dca` | Dual Chunk Attention (An et al., ICML 2024) | `chunk_size=20480`, `local_window=4096` |
-| `jetlong` | JetLong — Bifocal Dynamic Self-Extend (`G=⌈L/w⌉`, single-temperature 3-call A+B−C merge) | `w=32768`, `w_0=2048` |
+| `jetlong` | Jet-Long with position grouping `G=⌈L/w⌉` | `w=32768`, `w_0=2048` |
 | `jetlong_freq` | JetLongFreq — frequency-domain variant: Dynamic Squeeze + YaRN softmax temperature | `w=32768`, `w_0=2048` |
-| `jetlong_fused` | JetLong via a fused FlashAttention-4 / CuTe SM90 kernel (optional; SM90/H100 + CUDA 13 only — see the fused install section) | `w=32768`, `w_0=2048` |
+| `jetlong_fused` | Jet-Long with the optional Hopper CuTe specialization | `w=32768`, `w_0=2048` |
 
-Both `jetlong` and `jetlong_freq` share a 3-call FlashAttention prefill (near base
-RoPE + distant correction + windowed correction, merged via stabilized fp32 LSE);
-they differ in how the distant phase is computed (integer position grouping vs
-YaRN frequency interpolation).
+`jetlong` and `jetlong_fused` split prefill into nearby and distant attention
+regions and merge their softmax normalization in FP32. `jetlong_freq` uses
+YaRN frequency interpolation for distant tokens and keeps its three-pass
+FlashAttention prefill.
 See [`jetlm/modeling/jetlong/modeling_qwen3_jetlong.py`](jetlm/modeling/jetlong/modeling_qwen3_jetlong.py)
 and [`jetlm/modeling/jetlong_freq/modeling_qwen3_jetlong_freq.py`](jetlm/modeling/jetlong_freq/modeling_qwen3_jetlong_freq.py)
 for details.
