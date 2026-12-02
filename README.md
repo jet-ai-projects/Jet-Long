@@ -40,112 +40,99 @@ git clone https://github.com/jet-ai-projects/jet-long.git
 cd jet-long
 ```
 
-There are two installation profiles, both on Python 3.12 + torch 2.9.1+cu130:
-
-- **Default (FlashAttention-2)** — Steps 1–3 below. Supports every method
-  (`base`, `yarn`, `dntk`, `selfext`, `dca`, `jetlong`, `jetlong_freq`).
-- **Fused CuTe kernel (optional, SM90/H100 only)** — the *Fused CuTe kernel
-  environment* section below. A separate conda env for the `jetlong_fused` method.
-
-The only out-of-band dep is the FlashAttention build, which must be linked
-against the same CUDA toolkit as torch.
-
-### Step 1: Create the conda env
+Install the Python runtime with Python 3.10 or later.
 
 ```bash
-conda create -n jtl python=3.12 -y
-conda activate jtl
+python -m pip install .
 ```
 
-### Step 2: Install jetlm + Python deps
-
-`pip install -e .` reads [`pyproject.toml`](pyproject.toml) and pulls torch 2.9.1,
-transformers 5.3.0, datasets 4.6.1, accelerate, wandb, nvidia-ml-py, lm_eval
-(jetlm-ai fork pinned to the `jetai` tag), and the RULER/PG-19 metric deps
-(jieba, rouge, etc.):
+With Git installed, you can also install directly from GitHub.
 
 ```bash
-pip install -e .
+python -m pip install 'jet-long @ git+https://github.com/jet-ai-projects/Jet-Long.git@jetlong-generic-kernels'
 ```
 
-If your system CUDA major version doesn't match the torch wheel (the default
-pip wheel ships cu12, but H100 / Blackwell hosts often expose CUDA 13), force
-a matching torch wheel before building flash-attn:
+To select a GPU extra, replace `jet-long` in that command with
+`jet-long[hopper]`, `jet-long[blackwell]`, or `jet-long[blackwell,blackwell-fa4]`
+and follow the GPU setup below.
+
+To build a wheel for another environment, run `python -m pip wheel --no-deps .`
+and install the resulting wheel with pip. The distribution is named
+`jet-long` and the Python import is `jetlm`.
+
+Load a base Qwen3 checkpoint from a local directory or the Hugging Face Hub.
+
+```python
+from jetlm.modeling import load_jetlong
+
+model, tokenizer = load_jetlong("Qwen/Qwen3-1.7B-Base")
+inputs = tokenizer("Explain how flash attention works.", return_tensors="pt").to(model.device)
+tokens = model.generate(**inputs, max_new_tokens=64)
+print(tokenizer.decode(tokens[0, inputs.input_ids.shape[1]:], skip_special_tokens=True))
+```
+
+The loader defaults to BF16 on the current CUDA device or CPU. Pass
+`device="cpu"`, `device="cuda:1"` or a different `dtype` to override it.
+Use `local_files_only=True` for an offline Hub cache lookup. The base install
+supports Jet-Long with PyTorch attention and the shared kernels available on
+the device. It requires no FlashAttention, CuTe, or evaluation packages.
+For a CPU-only environment, install PyTorch from its CPU wheel index before
+installing Jet-Long.
 
 ```bash
-# Example: cu13 host
-pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cu130 --force-reinstall
+python -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
 ```
 
-### Step 3: Install flash-attention 2.8.3
+### Optional GPU fast paths
 
-Install or build flash-attn `2.8.3` against your torch + CUDA stack — either a
-matching pre-built wheel from the
-[Dao-AILab releases page](https://github.com/Dao-AILab/flash-attention/releases/tag/v2.8.3),
-or a from-source build of the `v2.8.3` tag. If you build from source, set
-`FLASH_ATTENTION_FORCE_BUILD=TRUE` so `pip` actually compiles instead of
-falling back to a stale pre-built wheel.
-
-> **Note:** `flash-attn==2.8.3` is required. The bleeding-edge `2.8.4` HEAD
-> build has a small-q NaN regression that silently corrupts decode. See
-> [`requirements.txt`](requirements.txt) for the pin.
-
-Beyond the Jet-Long context window, `jetlong` uses shared kernels for BF16
-and FP16 prefill, cached query blocks, and single-token decode. The kernels
-support grouped-query attention and padded batches. Dense BF16 single-token
-decode also retains its SM100 specialization for batch sizes 1 and 2 with
-16 or 32 query heads, 8 KV heads, and head dimension 128.
-Canonical batch-one prefill for these Qwen3 dimensions keeps the established
-FlashAttention rounding behavior. Canonical BF16 fresh prefill also uses this
-path on SM100 at larger batch sizes.
-Dense batch-two decode adopts a bounded KV buffer on the first extended
-step with at least 128K cached tokens. Subsequent tokens append in place.
-Set `JETLM_JETLONG_BLACKWELL=0` to select the original FA2 implementation.
-
-For native FlashAttention-4 prefill on SM100, install the optional packages in
-this standard CUDA 13 environment after installing flash-attn 2.8.3.
+The GPU configurations use Python 3.12 and PyTorch 2.9.1 built for CUDA 13.
+Create a separate Python environment for each configuration.
 
 ```bash
-pip install -e ".[blackwell-fa4]"
+python -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cu130
 ```
 
-With these packages installed, the same `jetlong` model automatically uses
-native FA4 for both prefill attention passes. The standard environment also
-supports FA2 prefill when the optional packages are absent.
+| GPU | pip extra | Fast paths |
+|---|---|---|
+| Hopper SM90 (H100) | `hopper` | FA4 b10 and CuTe prefill and decode |
+| Blackwell SM100 (B200, GB200) | `blackwell` | FA2 2.8.3 and the Blackwell prefill and decode kernels |
+| Blackwell SM100 (B200, GB200) | `blackwell,blackwell-fa4` | Adds native FA4 b19 prefill |
 
-### Fused CuTe kernel environment (optional — SM90/H100 only)
-
-The `jetlong_fused` method uses the shared Jet-Long attention kernels and
-retains its canonical batch-one prefill and dense single-token CuTe
-specializations on Hopper.
-It needs a **separate conda env** with the CuTe-DSL runtime plus `flash_attn_4`
-(which provides `flash_attn.cute`), on the same torch 2.9.1+cu130:
+On Hopper, install the extra and make the CUDA 13 toolkit and a C++ compiler
+available. The fused prefill merge compiles on first use and uses the PyTorch
+extension cache. Set `JETLM_TORCH_EXTENSIONS_DIR` to choose another cache.
 
 ```bash
-conda create -n jtl-fused python=3.12 -y
-conda activate jtl-fused
-pip install -e ".[fused]"     # base deps + nvidia-cutlass-dsl + quack-kernels + cuda-python + ...
-pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cu130 --force-reinstall
-# flash_attn_4 ships flash_attn.cute (beta) — install 4.0.0b10 (the block-sparse
-# prefill API the kernel relies on changed in b11):
-pip install flash_attn_4==4.0.0b10
+python -m pip install '.[hopper]'
 ```
 
-> **⚠️ This environment runs only `jetlong_fused`.** `flash_attn_4` provides
-> `flash_attn.cute` but **not** the FA2 forward kernels, so every other method —
-> including the non-fused `jetlong`, `yarn`, `dntk`, `selfext`, `dca`,
-> `jetlong_freq` — will **not** run here; they require the default `flash-attn`
-> 2.8.3 environment above. The automatic loader uses this environment on
-> NVIDIA **SM90/H100** with **CUDA 13**. Short contexts use native attention.
+On Blackwell, first install a matching
+[FlashAttention 2.8.3 wheel](https://github.com/Dao-AILab/flash-attention/releases/tag/v2.8.3)
+for your PyTorch, Python and machine architecture. To build FA2 from source,
+make the CUDA toolkit and a C++ compiler available and run these commands
+after installing the CUDA PyTorch wheel.
 
-Validate the kernel against reference attention with `pytest
-tests/test_fa4_cute_kernels.py` and `python
-scripts/throughput/check_cute_jetlong_parity.py --config-path
-model_cache/Qwen3-1.7B-Base-jetlong_fused` (run
-`scripts/model/setup_model_variants.sh` first so the modeling file is symlinked
-adjacent to the config). Load `jetlong_fused` models with
-`attn_implementation="sdpa"` (the fused kernel is invoked explicitly on the
-extended path; SDPA covers the within-32K-window path).
+```bash
+python -m pip install packaging psutil ninja setuptools wheel
+FLASH_ATTENTION_FORCE_BUILD=TRUE python -m pip install --no-build-isolation 'flash-attn==2.8.3'
+python -m pip install '.[blackwell]'
+```
+
+To add native FlashAttention-4 prefill in that Blackwell environment, run
+`python -m pip install '.[blackwell,blackwell-fa4]'`. The Hopper and
+Blackwell FA4 extras pin different versions of FlashAttention and CuTe DSL.
+
+The loader detects the GPU and installed FlashAttention stack when it loads
+the model. The Blackwell kernels support grouped-query attention and padded
+batches. Dense BF16 single-token decode retains its SM100 specialization for
+batch sizes 1 and 2 with 16 or 32 query heads, 8 KV heads, and head dimension 128.
+Dense batch-two decode adopts a bounded KV buffer on the first extended step
+with at least 128K cached tokens. Set `JETLM_JETLONG_BLACKWELL=0` in the FA2
+environment to select the original FA2 implementation.
+
+The `fused` extra remains available for existing environments that install
+FA4 b10 separately. For direct loading of a prepared `jetlong_fused` variant,
+use `attn_implementation="sdpa"`.
 
 ### Benchmarking fused throughput
 
@@ -173,6 +160,13 @@ Prefill should get ~1.24–1.31× FA2 speedup past 32K.
 ## 3. Quick Evaluation (Qwen3-1.7B-Base)
 
 Below is the complete from-scratch evaluation of the Qwen3-1.7B + jetlong row on all three benchmarks. All commands are run from the repo root with the python env activated.
+
+Install the evaluation dependencies from the repository after installing the
+Blackwell extra. This also installs the Jet-Long fork of the evaluation harness.
+
+```bash
+python -m pip install -r requirements-eval.txt
+```
 
 ### Step 1: Materialize the model_cache
 
@@ -306,23 +300,18 @@ name plus class name — not a Python import path. HF expects the file
 *adjacent to* `config.json` at load time, which is exactly what the modeling
 symlink provides.
 
-### Select the optimized variant automatically
+### Load from Python
 
-After running `scripts/model/setup_model_variants.sh`, pass the base checkpoint
-directory to `load_jetlong`.
+`load_jetlong()` accepts a standard Qwen3 Base checkpoint and attaches the
+default Jet-Long window settings. If a matching local sibling variant exists,
+it uses that variant's configuration and weights. A local checkpoint can also
+carry its own `jetlong` config.
 
 ```python
 from jetlm.modeling import load_jetlong
 
 model, tokenizer = load_jetlong("model_cache/Qwen3-1.7B-Base")
 ```
-
-The loader uses the current CUDA device and loads the sibling variant in BF16.
-It selects `jetlong_fused` with SDPA on Hopper (SM90) and `jetlong` with FA2
-on Blackwell (SM100). On Blackwell, the `blackwell-fa4` extra enables native
-FA4 prefill. Use the separate environment for each architecture described in
-the installation section. Set `CUDA_VISIBLE_DEVICES` or call
-`torch.cuda.set_device()` before loading to select a GPU.
 
 ### What a materialized variant looks like
 

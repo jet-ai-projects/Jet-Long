@@ -1,0 +1,11 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+datasets==4.6.1
+wandb
+nvidia-ml-py
+portalocker
+jieba
+rouge
+tqdm
+lm_eval[ruler] @ git+https://github.com/jetlm-ai/lm-evaluation-harness.git@jetai

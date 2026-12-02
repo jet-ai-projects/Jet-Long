@@ -14,10 +14,18 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import io, json, os, glob, wandb, tempfile, portalocker, torch, shutil
+import glob
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+import time
 from pathlib import Path
-
 from typing import Any, Mapping, Optional
+
+import torch
+
 from .dist import is_master, dist_barrier
 
 
@@ -60,6 +68,8 @@ def locked_atomic_write_json(
     """
     Take an exclusive lock on a dedicated lock file, then perform an atomic write.
     """
+    import portalocker
+
     lock_path = path + ".lock"
     # 'a+' ensures the lock file exists on first use; EX gives mutual exclusion.
     with portalocker.Lock(
@@ -75,6 +85,8 @@ def locked_read_json(
     Take a shared lock on the lock file and read JSON safely.
     Returns `default` (or {}) if file is missing/invalid.
     """
+    import portalocker
+
     lock_path = path + ".lock"
     try:
         with portalocker.Lock(
@@ -94,10 +106,9 @@ def locked_read_json(
     raise ValueError("json dict failure load, a sync bug happened")
 
 
-import time, json, hashlib, wandb
-
-
 def log_and_flush(wandb_run, length, log_dict):
+    import wandb
+
     # 1) Log metrics (async)
     wandb_run.log(log_dict, step=length, commit=True)
 

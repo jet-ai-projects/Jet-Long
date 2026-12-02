@@ -19,7 +19,10 @@ from jetlm.modeling.jetlong_fused import Qwen3JetLongFusedForCausalLM
 @torch.inference_mode()
 def test_legacy_prefill_only_accepts_the_canonical_checkpoint_geometry(monkeypatch, cuda_major):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (cuda_major, 0))
-    config = SimpleNamespace(head_dim=128, num_attention_heads=16, num_key_value_heads=8, output_attentions=False)
+    config = SimpleNamespace(
+        head_dim=128, num_attention_heads=16, num_key_value_heads=8, output_attentions=False,
+        _attn_implementation="flash_attention_2" if cuda_major == 10 else "sdpa",
+    )
     model = SimpleNamespace(config=config, has_sliding_layers=False, training=False)
     positions = torch.arange(24)
     states = SimpleNamespace(shape=(1, 24, 32), is_cuda=True, device=torch.device("cuda"), dtype=torch.bfloat16)
@@ -42,6 +45,10 @@ def test_legacy_prefill_only_accepts_the_canonical_checkpoint_geometry(monkeypat
 
     states.shape = (1, 2, 32)
     assert not use_legacy_qwen3_prefill(model, context, states, cache, positions[-2:], cuda_major, False)
+
+    states.shape = (1, 24, 32)
+    config._attn_implementation = "sdpa"
+    assert use_legacy_qwen3_prefill(model, context, states, cache, positions, cuda_major, False) == (cuda_major == 9)
 
 
 @pytest.mark.parametrize("model_class", [Qwen3JetLongForCausalLM, Qwen3JetLongFusedForCausalLM])

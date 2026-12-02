@@ -31,15 +31,11 @@ def _source_paths() -> list[str]:
     return [str(root / "merge_fused.cpp"), str(root / "merge_fused.cu")]
 
 
-def _build_directory() -> str:
-    explicit = os.environ.get("JETLM_TORCH_EXTENSIONS_DIR")
-    if explicit:
-        root = Path(explicit).expanduser()
-    elif os.environ.get("TORCH_EXTENSIONS_DIR"):
-        root = Path(os.environ["TORCH_EXTENSIONS_DIR"]).expanduser()
-    else:
-        root = Path(__file__).resolve().parents[2] / ".torch_extensions"
-    build_dir = root / "jetlm_merge_fused"
+def _build_directory() -> str | None:
+    explicit = os.environ.get("JETLM_TORCH_EXTENSIONS_DIR") or os.environ.get("TORCH_EXTENSIONS_DIR")
+    if not explicit:
+        return None
+    build_dir = Path(explicit).expanduser() / "jetlm_merge_fused"
     build_dir.mkdir(parents=True, exist_ok=True)
     return str(build_dir)
 
