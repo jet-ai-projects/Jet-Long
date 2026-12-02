@@ -1,14 +1,16 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 from transformers.cache_utils import DynamicLayer
-
-from jetlm.kernels.blackwell_cache import AppendOnlyLayer
 
 
 @torch.no_grad()
 def test_append_cache_reuses_storage_and_preserves_a_cropped_snapshot():
+    pytest.importorskip("triton")
+    from jetlm.kernels.blackwell_cache import AppendOnlyLayer
+
     rng = torch.Generator().manual_seed(45)
     reference = DynamicLayer()
     candidate = AppendOnlyLayer(allow_cpu=True)

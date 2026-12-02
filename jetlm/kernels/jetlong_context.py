@@ -423,6 +423,7 @@ def use_legacy_qwen3_prefill(model, context, hidden_states, cache, cache_positio
     config = model.config
     return (
         context is not None
+        and (cuda_major != 10 or config._attn_implementation == "flash_attention_2")
         and hidden_states.shape[0] == 1
         and 1 < hidden_states.shape[1] == context.k_positions.shape[-1]
         and hidden_states.is_cuda

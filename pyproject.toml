@@ -2,27 +2,29 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "jet-long"
 version = "1.0"
 readme = "README.md"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 description = "Training-free length extrapolation methods for Qwen3 base models, evaluated on RULER / HELMET / PG-19."
 requires-python = ">=3.10"
 dependencies = [
-    "torch==2.9.1", "accelerate", "transformers==5.3.0", "datasets==4.6.1",
-    "wandb", "nvidia-ml-py", "portalocker", "pyyaml",
-    "jieba", "rouge",
-    "lm_eval[ruler]@git+https://github.com/jetlm-ai/lm-evaluation-harness.git@jetai",
+    "torch==2.9.1", "transformers==5.3.0", "accelerate", "numpy", "pyyaml",
 ]
 
-# Optional extras for the fused FlashAttention-4 / CuTe SM90 kernels (jetlm.kernels),
-# used only by the `jetlong_fused` method. SM90/H100 + CUDA 13 only. Install with
-# `pip install -e ".[fused]"`. NOTE: flash_attn_4 (which provides flash_attn.cute) is a
-# beta and must be installed separately — see the fused install section in README.md.
 [project.optional-dependencies]
+hopper = ["jet-long[fused]", "flash-attn-4==4.0.0b10"]
+blackwell = ["flash-attn==2.8.3"]
+eval = [
+    "datasets==4.6.1", "wandb", "nvidia-ml-py", "portalocker",
+    "jieba", "rouge", "tqdm",
+]
+
+# Legacy Hopper extra for environments that install FlashAttention separately.
 fused = [
     "nvidia-cutlass-dsl==4.5.1", "nvidia-cutlass-dsl-libs-base==4.5.1",
     "quack-kernels==0.4.1", "cuda-python==13.2.0", "cuda-bindings==13.2.0",
@@ -88,3 +90,5 @@ include = ["jetlm*"]
 
 [tool.setuptools.package-data]
 "jetlm.kernels" = ["csrc/*.cpp", "csrc/*.cu"]
+"jetlm.evaluation" = ["configs/*.yaml"]
+"jetlm.evaluation.ruler" = ["config_tasks.yaml"]
